@@ -1481,21 +1481,15 @@ do_revert() {
     done
   fi
 
-  # 3. 移除受控的 ~/.local/bin 与 /usr/local/bin 入口（不触碰 agy 等非受控命令）
+  # 3. 移除受控的 /usr/local/bin 入口（不触碰非受控命令）
   if [[ -f "$MANAGED_BINS_FILE" ]]; then
     local managed_bins=() bin_path
     mapfile -t managed_bins < "$MANAGED_BINS_FILE"
     for bin_path in "${managed_bins[@]}"; do
       [[ -n "$bin_path" ]] || continue
-      if [[ -e "$bin_path" || -L "$bin_path" ]]; then
-        if is_managed_bin "$bin_path"; then
-          if [[ "$bin_path" == /usr/local/bin/* ]]; then
-            run_sudo rm -f "$bin_path"
-          else
-            run_cmd rm -f "$bin_path"
-          fi
-          ok "已移除受控命令入口: ${bin_path}"
-        fi
+      if [[ -e "$bin_path" || -L "$bin_path" ]] && is_managed_bin "$bin_path"; then
+        run_sudo rm -f "$bin_path"
+        ok "已移除受控命令入口: ${bin_path}"
       fi
     done
   fi
