@@ -353,7 +353,6 @@ upsert_managed_block() {
 
 remove_managed_block() {
   local target_file="$1"
-  local use_sudo="${2:-0}"
 
   [[ -f "$target_file" ]] || return 0
   grep -qF "$BLOCK_START" "$target_file" || return 0
@@ -380,11 +379,7 @@ remove_managed_block() {
     }
   ' "$tmp_file" > "$trimmed"
 
-  if [[ "$use_sudo" -eq 1 ]]; then
-    run_sudo cp "$trimmed" "$target_file"
-  else
-    cp "$trimmed" "$target_file"
-  fi
+  cp "$trimmed" "$target_file"
   rm -f "$tmp_file" "$trimmed"
   ok "已清理配置块: ${target_file}"
 }
@@ -420,11 +415,10 @@ is_managed_bin() {
   return 1
 }
 
-# 在 ~/.local/bin 或 /usr/local/bin 安装受控软链（不覆盖非受控文件）
+# 在 /usr/local/bin 安装受控软链（不覆盖非受控文件）
 install_managed_symlink() {
   local src="$1"
   local dst="$2"
-  local use_sudo="${3:-0}"
 
   if [[ -e "$dst" || -L "$dst" ]]; then
     if ! is_managed_bin "$dst"; then
@@ -433,21 +427,15 @@ install_managed_symlink() {
     fi
   fi
 
-  if [[ "$use_sudo" -eq 1 ]]; then
-    run_sudo mkdir -p "$(dirname "$dst")"
-    run_sudo ln -sfn "$src" "$dst"
-  else
-    run_cmd mkdir -p "$(dirname "$dst")"
-    run_cmd ln -sfn "$src" "$dst"
-  fi
+  run_sudo mkdir -p "$(dirname "$dst")"
+  run_sudo ln -sfn "$src" "$dst"
   record_unique_line "$MANAGED_BINS_FILE" "$dst"
 }
 
-# 安装受控可执行包装脚本（确保非交互 sh -c 等无 env 场景也能生效）
+# 在 /usr/local/bin 安装受控可执行包装脚本（确保非交互 sh -c 等无 env 场景也能生效）
 install_managed_wrapper() {
   local dst="$1"
   local content="$2"
-  local use_sudo="${3:-0}"
 
   if [[ -e "$dst" || -L "$dst" ]]; then
     if ! is_managed_bin "$dst"; then
@@ -466,17 +454,10 @@ install_managed_wrapper() {
   printf '%s\n' "$content" > "$tmp_file"
   chmod 755 "$tmp_file"
 
-  if [[ "$use_sudo" -eq 1 ]]; then
-    run_sudo mkdir -p "$(dirname "$dst")"
-    run_sudo rm -f "$dst"
-    run_sudo cp "$tmp_file" "$dst"
-    run_sudo chmod 755 "$dst"
-  else
-    mkdir -p "$(dirname "$dst")"
-    rm -f "$dst"
-    cp "$tmp_file" "$dst"
-    chmod 755 "$dst"
-  fi
+  run_sudo mkdir -p "$(dirname "$dst")"
+  run_sudo rm -f "$dst"
+  run_sudo cp "$tmp_file" "$dst"
+  run_sudo chmod 755 "$dst"
   rm -f "$tmp_file"
   record_unique_line "$MANAGED_BINS_FILE" "$dst"
 }
@@ -602,8 +583,7 @@ install_base_apt_packages() {
 setup_base_tool_links() {
   # Debian 的 fd-find 可执行文件名为 fdfind，补上标准 `fd` 入口供 AI Agent 与脚本调用
   if [[ -x "/usr/bin/fdfind" ]]; then
-    install_managed_symlink "/usr/bin/fdfind" "${HOME}/.local/bin/fd" 0
-    install_managed_symlink "/usr/bin/fdfind" "/usr/local/bin/fd" 1
+    install_managed_symlink "/usr/bin/fdfind" "/usr/local/bin/fd"
   fi
 }
 
@@ -750,12 +730,11 @@ install_jdk() {
     done
   fi
 
-  # 4.4 在 ~/.local/bin 和 /usr/local/bin 暴露指向 SDKMAN current 的稳定入口（非交互式 Shell 与 AI Agent 同步跟随 sdk default 切换）
+  # 4.4 在 /usr/local/bin 暴露指向 SDKMAN current 的稳定入口（非交互式 Shell 与 AI Agent 同步跟随 sdk default 切换）
   local tool
   for tool in java javac jar jshell native-image; do
     if [[ -x "${JDK_CURRENT_LINK}/bin/${tool}" ]]; then
-      install_managed_symlink "${JDK_CURRENT_LINK}/bin/${tool}" "${HOME}/.local/bin/${tool}" 0
-      install_managed_symlink "${JDK_CURRENT_LINK}/bin/${tool}" "/usr/local/bin/${tool}" 1
+      install_managed_symlink "${JDK_CURRENT_LINK}/bin/${tool}" "/usr/local/bin/${tool}"
     fi
   done
 }
@@ -763,6 +742,22 @@ install_jdk() {
 # ------------------------------------------------------------------------------
 # 5. Maven & Gradle：0 MB 复用宿主机纯 Java 发行版（跑在 Linux JVM 上）+ 共享缓存
 # ------------------------------------------------------------------------------
+install_java_cli_wrapper() {
+  local name="$1"
+  local target_bin="$2"
+  local wrapper
+  wrapper=$(cat <<EOF
+#!/usr/bin/env sh
+${WRAPPER_MARK}
+if { [ -z "\${JAVA_HOME:-}" ] || [ ! -x "\${JAVA_HOME}/bin/java" ]; } && [ -d "${JDK_CURRENT_LINK}/bin" ]; then
+  export JAVA_HOME="${JDK_CURRENT_LINK}"
+  export GRAALVM_HOME="\$JAVA_HOME"
+fi
+exec "${target_bin}" "\$@"
+EOF
+)
+  install_managed_wrapper "/usr/local/bin/${name}" "$wrapper"
+}
 setup_maven_and_gradle() {
   local mac_home="$1"
 
@@ -814,19 +809,7 @@ setup_maven_and_gradle() {
   fi
 
   if [[ -n "$mvn_bin" ]]; then
-    local mvn_wrapper
-    mvn_wrapper=$(cat <<EOF
-#!/usr/bin/env sh
-${WRAPPER_MARK}
-if { [ -z "\${JAVA_HOME:-}" ] || [ ! -x "\${JAVA_HOME}/bin/java" ]; } && [ -d "${JDK_CURRENT_LINK}/bin" ]; then
-  export JAVA_HOME="${JDK_CURRENT_LINK}"
-  export GRAALVM_HOME="\$JAVA_HOME"
-fi
-exec "${mvn_bin}" "\$@"
-EOF
-)
-    install_managed_wrapper "${HOME}/.local/bin/mvn" "$mvn_wrapper" 0
-    install_managed_wrapper "/usr/local/bin/mvn" "$mvn_wrapper" 1
+    install_java_cli_wrapper "mvn" "$mvn_bin"
   fi
 
   # 5.2 若宿主机存在纯 Java Gradle（SDKMAN / Homebrew），同样 0 MB 复用（使用 Linux JVM）
@@ -844,19 +827,7 @@ EOF
   done
 
   if [[ -n "$gradle_bin" ]]; then
-    local gradle_wrapper
-    gradle_wrapper=$(cat <<EOF
-#!/usr/bin/env sh
-${WRAPPER_MARK}
-if { [ -z "\${JAVA_HOME:-}" ] || [ ! -x "\${JAVA_HOME}/bin/java" ]; } && [ -d "${JDK_CURRENT_LINK}/bin" ]; then
-  export JAVA_HOME="${JDK_CURRENT_LINK}"
-  export GRAALVM_HOME="\$JAVA_HOME"
-fi
-exec "${gradle_bin}" "\$@"
-EOF
-)
-    install_managed_wrapper "${HOME}/.local/bin/gradle" "$gradle_wrapper" 0
-    install_managed_wrapper "/usr/local/bin/gradle" "$gradle_wrapper" 1
+    install_java_cli_wrapper "gradle" "$gradle_bin"
   fi
 
   # 5.3 若宿主机存在纯 Java Quarkus CLI（SDKMAN / Homebrew），同样 0 MB 复用（跑在 Linux GraalVM 上，支持 Linux native 构建）
@@ -874,19 +845,7 @@ EOF
   done
 
   if [[ -n "$quarkus_bin" ]]; then
-    local quarkus_wrapper
-    quarkus_wrapper=$(cat <<EOF
-#!/usr/bin/env sh
-${WRAPPER_MARK}
-if { [ -z "\${JAVA_HOME:-}" ] || [ ! -x "\${JAVA_HOME}/bin/java" ]; } && [ -d "${JDK_CURRENT_LINK}/bin" ]; then
-  export JAVA_HOME="${JDK_CURRENT_LINK}"
-  export GRAALVM_HOME="\$JAVA_HOME"
-fi
-exec "${quarkus_bin}" "\$@"
-EOF
-)
-    install_managed_wrapper "${HOME}/.local/bin/quarkus" "$quarkus_wrapper" 0
-    install_managed_wrapper "/usr/local/bin/quarkus" "$quarkus_wrapper" 1
+    install_java_cli_wrapper "quarkus" "$quarkus_bin"
   fi
 
   # 5.4 跨平台依赖仓库共享（0 MB 占用）
@@ -1089,7 +1048,7 @@ setup_node_and_pnpm() {
     fi
   fi
 
-  # 6.5 暴露全局入口（~/.local/bin 与 /usr/local/bin），保证非交互式环境同样可用
+  # 6.5 暴露全局入口到 /usr/local/bin，保证非交互式环境同样可用
   if [[ -x "${pnpm_bin_dir}/pnpm" || "$DRY_RUN" -eq 1 ]]; then
     local pnpm_wrapper
     pnpm_wrapper=$(cat <<EOF
@@ -1099,8 +1058,7 @@ export PNPM_HOME="\${PNPM_HOME:-${PNPM_HOME_DIR}}"
 exec "${pnpm_bin_dir}/pnpm" "\$@"
 EOF
 )
-    install_managed_wrapper "${HOME}/.local/bin/pnpm" "$pnpm_wrapper" 0
-    install_managed_wrapper "/usr/local/bin/pnpm" "$pnpm_wrapper" 1
+    install_managed_wrapper "/usr/local/bin/pnpm" "$pnpm_wrapper"
 
     local pnpx_wrapper
     pnpx_wrapper=$(cat <<EOF
@@ -1110,8 +1068,7 @@ export PNPM_HOME="\${PNPM_HOME:-${PNPM_HOME_DIR}}"
 exec "${pnpm_bin_dir}/pnpm" dlx "\$@"
 EOF
 )
-    install_managed_wrapper "${HOME}/.local/bin/pnpx" "$pnpx_wrapper" 0
-    install_managed_wrapper "/usr/local/bin/pnpx" "$pnpx_wrapper" 1
+    install_managed_wrapper "/usr/local/bin/pnpx" "$pnpx_wrapper"
   fi
 
   # node 为原生二进制，可直接软链；npm / npx 是依赖相对 dirname "$0" 的 shim，必须用包装脚本调用
@@ -1122,8 +1079,7 @@ EOF
     node_target="${PNPM_HOME_DIR}/node"
   fi
   if [[ -n "$node_target" ]]; then
-    install_managed_symlink "$node_target" "${HOME}/.local/bin/node" 0
-    install_managed_symlink "$node_target" "/usr/local/bin/node" 1
+    install_managed_symlink "$node_target" "/usr/local/bin/node"
   fi
 
   local shim_tool shim_target shim_wrapper
@@ -1142,8 +1098,7 @@ export PNPM_HOME="\${PNPM_HOME:-${PNPM_HOME_DIR}}"
 exec "${shim_target}" "\$@"
 EOF
 )
-      install_managed_wrapper "${HOME}/.local/bin/${shim_tool}" "$shim_wrapper" 0
-      install_managed_wrapper "/usr/local/bin/${shim_tool}" "$shim_wrapper" 1
+      install_managed_wrapper "/usr/local/bin/${shim_tool}" "$shim_wrapper"
     fi
   done
 }
@@ -1200,7 +1155,7 @@ EOF
   local tool
   for tool in uv uvx; do
     if [[ -x "${HOME}/.local/bin/${tool}" ]]; then
-      install_managed_symlink "${HOME}/.local/bin/${tool}" "/usr/local/bin/${tool}" 1
+      install_managed_symlink "${HOME}/.local/bin/${tool}" "/usr/local/bin/${tool}"
     fi
   done
 }
@@ -1283,7 +1238,7 @@ setup_mac_links() {
 
     # 同步暴露到 /usr/local/bin，确保非交互式最小 PATH (如 sh -c / cron / git hooks) 也能找到
     if [[ -e "${cmdlinks_dir}/${tool}" || -L "${cmdlinks_dir}/${tool}" || "$DRY_RUN" -eq 1 ]]; then
-      install_managed_symlink "${cmdlinks_dir}/${tool}" "/usr/local/bin/${tool}" 1
+      install_managed_symlink "${cmdlinks_dir}/${tool}" "/usr/local/bin/${tool}"
     fi
   done
 }
@@ -1546,9 +1501,9 @@ do_revert() {
   fi
 
   # 4. 清理 Shell、Git、uv、npm、pnpm 配置（仅清理本脚本写入的项，保留用户自定义配置）
-  remove_managed_block "${HOME}/.bashrc" 0
-  remove_managed_block "${HOME}/.profile" 0
-  remove_managed_block "${HOME}/.zshrc" 0
+  remove_managed_block "${HOME}/.bashrc"
+  remove_managed_block "${HOME}/.profile"
+  remove_managed_block "${HOME}/.zshrc"
   if [[ -f "${HOME}/.zshrc" && ! -s "${HOME}/.zshrc" ]]; then
     run_cmd rm -f "${HOME}/.zshrc"
   fi
@@ -1565,11 +1520,11 @@ do_revert() {
       fi
     fi
   fi
-  remove_managed_block "${HOME}/.gitconfig" 0
+  remove_managed_block "${HOME}/.gitconfig"
   if [[ -f "${HOME}/.gitconfig" && ! -s "${HOME}/.gitconfig" ]]; then
     run_cmd rm -f "${HOME}/.gitconfig"
   fi
-  remove_managed_block "${HOME}/.config/uv/uv.toml" 0
+  remove_managed_block "${HOME}/.config/uv/uv.toml"
   if [[ -f "${HOME}/.config/uv/uv.toml" && ! -s "${HOME}/.config/uv/uv.toml" ]]; then
     run_cmd rm -f "${HOME}/.config/uv/uv.toml"
   fi
