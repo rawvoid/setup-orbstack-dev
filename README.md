@@ -21,11 +21,13 @@ chmod +x setup-orbstack-dev.sh
 ./setup-orbstack-dev.sh
 ```
 
-完成后刷新当前会话（新终端自动生效）：
+完成后切换当前会话（新终端会自动进入配置好的 `zsh`）：
 
 ```bash
-source ~/.bashrc
+exec zsh
 ```
+
+> 若使用 `--no-zsh` 保持 Bash，则执行 `source ~/.bashrc`。
 
 ---
 
@@ -50,6 +52,7 @@ source ~/.bashrc
 - **Node / pnpm**：独立单文件版 `pnpm`（**精确对齐宿主机版本**，先装成功再清理旧版）+ `pnpm env use --global lts` 管理官方精简 Node.js（零 Debian `npm` 依赖膨胀）。
 - **Python**：轻量 `python3` + 独立单文件版 `uv` / `uvx`。
 - **AI Agent 常用 CLI**：`rg` (`ripgrep`)、`fd` (`fd-find`)、`jq`、`file`、`less`、`lsof`、`patch`、`tree`、`nc`、`sqlite3`、`rsync`、`tmux`。
+- **交互式 Shell**：默认通过系统官方源安装并自动切换为轻量 `zsh` + `zsh-autosuggestions` + `zsh-syntax-highlighting`（含历史持久化、补全与常用键位修复，无需 Oh My Zsh，启动约 ~20 ms）；同时保留 `~/.bashrc` 与 `/etc/profile.d`，对 AI Agent 与非交互脚本零影响，且支持 `--no-zsh` 跳过、`--revert` 自动切回原 Shell。
 
 ---
 
@@ -60,6 +63,7 @@ source ~/.bashrc
 --node-version <ver>         指定通过 pnpm env 安装的 Node 版本（默认: lts）
 --pnpm-version <ver|auto>    指定 pnpm 版本（默认: auto，精确对齐宿主机版本）
 --mac-links "<cmd1 cmd2>"    指定通过 mac link 链接的宿主机白名单命令
+--no-zsh                     跳过安装与切换 zsh（保持当前默认登录 Shell）
 --upgrade                    模板机升级：更新 APT / GraalVM / Node / pnpm(对齐宿主机) / uv 并清理旧版
 --skip-install               跳过软件安装，仅刷新软链、缓存、Git 与环境变量
 --dry-run                    预览所有操作，不做实际修改

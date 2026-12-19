@@ -17,18 +17,20 @@ set -euo pipefail
 #      - Java：Linux 独立 SDKMAN 管理 Oracle GraalVM 25（默认含 gcc/make/zlib1g-dev，开箱支持 native-image，随时 sdk 切换多版本）
 #      - Node/pnpm：独立单文件版 pnpm（精确对齐宿主机版本）+ `pnpm env` 管理官方精简 Node.js（零 Debian npm 垃圾包）
 #      - Python：极简 python3 + 独立单文件版 uv（共享宿主机缓存）
+#      - 交互式 Shell：默认安装并切换至轻量 zsh + zsh-autosuggestions + zsh-syntax-highlighting（支持 --no-zsh 跳过）
 #   3. 任何环境下都能稳定使用：
-#      - 同步配置 ~/.bashrc、~/.profile、~/.zshrc（若存在）、/etc/profile.d/、
+#      - 同步配置 ~/.zshrc、~/.bashrc、~/.profile、/etc/profile.d/、
 #        ~/.config/uv/uv.toml、~/.config/pnpm/rc、~/.npmrc 与 /usr/local/bin 入口
-#      - 交互式 Shell、非交互式 sh -c、Git Hooks、AI Agent 全部开箱即用
+#      - 交互式 Shell（zsh/bash）、非交互式 sh -c、Git Hooks、AI Agent 全部开箱即用
 #      - 幂等可重复运行，内置 --upgrade 模板机升级、--dry-run 预览与 --revert 无损还原
 #
 # 用法：
 #   chmod +x ~/setup-orbstack-dev.sh
-#   ~/setup-orbstack-dev.sh                        # 全新 VM 一键全自动配置（默认含 native-image 编译依赖）
+#   ~/setup-orbstack-dev.sh                        # 全新 VM 一键全自动配置（默认含 native-image 与 zsh）
 #   ~/setup-orbstack-dev.sh --upgrade              # 模板机升级：更新 APT / GraalVM / Node / pnpm(对齐宿主机) / uv 并清理旧版
 #   GRAALVM_VERSION=26 ~/setup-orbstack-dev.sh     # 安装并切换至更高主版本 GraalVM
 #   ~/setup-orbstack-dev.sh --mac-user alice       # 手动指定 macOS 用户名
+#   ~/setup-orbstack-dev.sh --no-zsh               # 保持原默认 Shell，不安装与切换 zsh
 #   ~/setup-orbstack-dev.sh --skip-install         # 跳过安装，仅刷新软链、缓存与配置
 #   ~/setup-orbstack-dev.sh --dry-run              # 预览所有动作而不实际修改
 #   ~/setup-orbstack-dev.sh --revert               # 无损还原脚本创建的配置与链接
@@ -41,6 +43,7 @@ PNPM_VERSION="${PNPM_VERSION:-auto}"
 MAVEN_FALLBACK_VERSION="${MAVEN_FALLBACK_VERSION:-3.9.9}"
 MAC_LINK_TOOLS_STR="${MAC_LINK_TOOLS_STR:-gh docker actionlint shellcheck adb fastboot redis-cli}"
 
+INSTALL_ZSH=1
 SKIP_INSTALL=0
 UPGRADE=0
 DRY_RUN=0
@@ -49,6 +52,7 @@ REVERT=0
 STATE_DIR="${HOME}/.local/share/orbstack-dev-env"
 MANAGED_BINS_FILE="${STATE_DIR}/managed-bins.txt"
 MAC_LINKS_FILE="${STATE_DIR}/mac-links.txt"
+ORIG_SHELL_FILE="${STATE_DIR}/orig-shell.txt"
 SDKMAN_DIR_PATH="${HOME}/.sdkman"
 JDK_CURRENT_LINK="${SDKMAN_DIR_PATH}/candidates/java/current"
 PNPM_HOME_DIR="${HOME}/.local/share/pnpm"
@@ -67,6 +71,7 @@ usage() {
   --node-version <ver>         指定通过 pnpm env 安装的 Node 版本（默认: lts）
   --pnpm-version <ver|auto>    指定 pnpm 版本（默认: auto，精确对齐宿主机版本以共享 store）
   --mac-links "<cmd1 cmd2>"    指定通过 mac link 链接的宿主机白名单命令（默认: "gh docker actionlint shellcheck adb fastboot redis-cli"）
+  --no-zsh                     跳过安装与切换 zsh（保持当前默认登录 Shell）
   --upgrade                    升级 APT 与已安装的 GraalVM / Node / pnpm(对齐宿主机) / uv 并清理旧版（适合模板机维护）
   --skip-install               跳过软件安装，仅配置软链、共享缓存、Git 与环境变量
   --dry-run                    仅打印将要执行的操作，不做任何修改
@@ -89,6 +94,8 @@ while [[ $# -gt 0 ]]; do
     --mac-links)
       [[ $# -ge 2 ]] || { echo "错误: --mac-links 需要提供空格分隔的命令列表" >&2; exit 1; }
       MAC_LINK_TOOLS_STR="$2"; shift 2 ;;
+    --no-zsh)
+      INSTALL_ZSH=0; shift ;;
     --upgrade)
       UPGRADE=1; shift ;;
     --skip-install)
@@ -554,6 +561,13 @@ install_base_apt_packages() {
     zlib1g-dev
     make
   )
+  if [[ "$INSTALL_ZSH" -eq 1 ]]; then
+    required_pkgs+=(
+      zsh
+      zsh-autosuggestions
+      zsh-syntax-highlighting
+    )
+  fi
 
   local missing=()
   local pkg pkg_status
@@ -1340,12 +1354,112 @@ EOF
 
   upsert_managed_block "${HOME}/.bashrc" "$profile_block" 0
   upsert_managed_block "${HOME}/.profile" "$profile_block" 0
-  if [[ -f "${HOME}/.zshrc" ]]; then
+
+  if [[ "$INSTALL_ZSH" -eq 1 ]] && { command -v zsh >/dev/null 2>&1 || [[ "$DRY_RUN" -eq 1 ]]; }; then
+    local zsh_interactive_block zshrc_block
+    zsh_interactive_block=$(cat <<'EOF'
+# 6. Zsh 交互式体验（历史持久化 + 补全 + autosuggestions + syntax-highlighting）
+if [[ -o interactive ]]; then
+  HISTFILE="${HISTFILE:-$HOME/.zsh_history}"
+  HISTSIZE=50000
+  SAVEHIST=50000
+  setopt HIST_IGNORE_DUPS HIST_IGNORE_SPACE SHARE_HISTORY INC_APPEND_HISTORY
+
+  autoload -Uz compinit
+  if [[ -f "$HOME/.zcompdump" ]]; then
+    compinit -C
+  else
+    compinit -i
+  fi
+
+  bindkey -e
+  bindkey '^[[3~' delete-char
+  bindkey '^[[H' beginning-of-line
+  bindkey '^[[F' end-of-line
+  bindkey '^[[1~' beginning-of-line
+  bindkey '^[[4~' end-of-line
+  bindkey '^[OH' beginning-of-line
+  bindkey '^[OF' end-of-line
+  bindkey '^[[1;5C' forward-word
+  bindkey '^[[1;5D' backward-word
+  bindkey '^[[A' history-beginning-search-backward
+  bindkey '^[[B' history-beginning-search-forward
+  bindkey '^[OA' history-beginning-search-backward
+  bindkey '^[OB' history-beginning-search-forward
+
+  if [[ -z "${PROMPT:-}" || "${PROMPT}" == "%m%# " ]]; then
+    PROMPT='%F{green}%n@%m%f:%F{blue}%~%f%# '
+  fi
+
+  if [[ -r /usr/share/zsh-autosuggestions/zsh-autosuggestions.zsh ]]; then
+    source /usr/share/zsh-autosuggestions/zsh-autosuggestions.zsh
+  fi
+  # zsh-syntax-highlighting 必须放在最后加载
+  if [[ -r /usr/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh ]]; then
+    source /usr/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh
+  fi
+fi
+EOF
+)
+    zshrc_block="${profile_block}"$'\n\n'"${zsh_interactive_block}"
+    upsert_managed_block "${HOME}/.zshrc" "$zshrc_block" 0
+  elif [[ -f "${HOME}/.zshrc" ]]; then
     upsert_managed_block "${HOME}/.zshrc" "$profile_block" 0
   fi
 
   # 同步写入 /etc/profile.d，覆盖登录 Shell（且 --revert 会完整删除）
   upsert_managed_block "$PROFILE_D_FILE" "$profile_block" 1
+}
+
+setup_default_zsh() {
+  [[ "$INSTALL_ZSH" -eq 1 ]] || return 0
+
+  local zsh_bin="" candidate
+  for candidate in "/usr/bin/zsh" "/bin/zsh" "$(command -v zsh 2>/dev/null || true)"; do
+    if [[ -n "$candidate" && -x "$candidate" ]]; then
+      if [[ -r /etc/shells ]] && grep -qxF "$candidate" /etc/shells 2>/dev/null; then
+        zsh_bin="$candidate"
+        break
+      elif [[ -z "$zsh_bin" ]]; then
+        zsh_bin="$candidate"
+      fi
+    fi
+  done
+
+  if [[ -z "$zsh_bin" ]]; then
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      printf '\033[1;36m[DRY ]\033[0m sudo chsh -s /usr/bin/zsh %s\n' "$(id -un)"
+    else
+      warn "未找到可用的 zsh，跳过切换默认登录 Shell。"
+    fi
+    return 0
+  fi
+
+  local target_user current_shell
+  target_user="$(id -un)"
+  current_shell="$(getent passwd "$target_user" 2>/dev/null | cut -d: -f7 || true)"
+
+  if [[ "$current_shell" == "$zsh_bin" || "$(basename "${current_shell:-}")" == "zsh" ]]; then
+    ok "默认登录 Shell 已是 zsh: ${current_shell}"
+    return 0
+  fi
+
+  # 首次切换前记录原默认 Shell，供 --revert 无损还原
+  if [[ -n "$current_shell" && ! -f "$ORIG_SHELL_FILE" ]]; then
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      printf '\033[1;36m[DRY ]\033[0m 记录原默认 Shell (%s) -> %s\n' "$current_shell" "$ORIG_SHELL_FILE"
+    else
+      ensure_state_dir
+      printf '%s\n' "$current_shell" > "$ORIG_SHELL_FILE"
+    fi
+  fi
+
+  log "切换用户 ${target_user} 的默认登录 Shell: ${current_shell:-unknown} -> ${zsh_bin}"
+  if run_sudo chsh -s "$zsh_bin" "$target_user"; then
+    ok "默认登录 Shell 已切换为: ${zsh_bin}（新终端自动生效，当前终端可执行: exec zsh）"
+  else
+    warn "切换默认 Shell 失败，可手动执行: sudo chsh -s ${zsh_bin} ${target_user}"
+  fi
 }
 
 # ------------------------------------------------------------------------------
@@ -1401,6 +1515,22 @@ do_revert() {
   remove_managed_block "${HOME}/.bashrc" 0
   remove_managed_block "${HOME}/.profile" 0
   remove_managed_block "${HOME}/.zshrc" 0
+  if [[ -f "${HOME}/.zshrc" && ! -s "${HOME}/.zshrc" ]]; then
+    run_cmd rm -f "${HOME}/.zshrc"
+  fi
+  if [[ -f "$ORIG_SHELL_FILE" ]]; then
+    local orig_shell target_user current_shell
+    orig_shell="$(head -n 1 "$ORIG_SHELL_FILE" 2>/dev/null || true)"
+    target_user="$(id -un)"
+    current_shell="$(getent passwd "$target_user" 2>/dev/null | cut -d: -f7 || true)"
+    if [[ -n "$orig_shell" && -x "$orig_shell" && "$current_shell" != "$orig_shell" ]]; then
+      if run_sudo chsh -s "$orig_shell" "$target_user"; then
+        ok "已还原默认登录 Shell: ${current_shell:-unknown} -> ${orig_shell}"
+      else
+        warn "还原默认登录 Shell 失败，可手动执行: sudo chsh -s ${orig_shell} ${target_user}"
+      fi
+    fi
+  fi
   remove_managed_block "${HOME}/.gitconfig" 0
   if [[ -f "${HOME}/.gitconfig" && ! -s "${HOME}/.gitconfig" ]]; then
     run_cmd rm -f "${HOME}/.gitconfig"
@@ -1443,7 +1573,7 @@ do_revert() {
   echo
   echo "========================================================================"
   ok "无损还原完成！请重新打开终端或执行: exec bash"
-  echo "提示：系统基础包 (git/unzip/zip/xz-utils/python3/ripgrep/fd-find/jq/file/less/lsof/patch/tree/netcat-openbsd/sqlite3/rsync/tmux/gcc/make 等) 未自动卸载以免影响其他工具；"
+  echo "提示：系统基础包 (git/zsh/unzip/zip/xz-utils/python3/ripgrep/fd-find/jq/file/less/lsof/patch/tree/netcat-openbsd/sqlite3/rsync/tmux/gcc/make 等) 未自动卸载以免影响其他工具；"
   echo "      如确认不需要，可手动执行 sudo apt-get purge ... && sudo apt-get autoremove --purge"
   echo "========================================================================"
 }
@@ -1478,6 +1608,7 @@ main() {
   setup_mac_links
   setup_git_config "$mac_home"
   setup_shell_profiles "$mac_home"
+  setup_default_zsh
 
   # 刷新当前进程环境变量以便下方摘要准确输出
   export PATH="${HOME}/.local/bin:/usr/local/bin:${PATH}"
@@ -1497,9 +1628,27 @@ main() {
     ok "Dry-Run 预览完成（未做任何实际修改）。"
   else
     ok "全部配置完成！请执行以下命令使当前终端立即生效（新终端自动生效）："
-    echo "    source ~/.bashrc"
+    if [[ "$INSTALL_ZSH" -eq 1 ]] && command -v zsh >/dev/null 2>&1; then
+      echo "    exec zsh        # 立即进入配置好的 zsh（含历史建议与语法高亮）"
+    else
+      echo "    source ~/.bashrc"
+    fi
     echo
     echo "当前环境验证摘要："
+    if command -v zsh >/dev/null 2>&1; then
+      local login_shell zsh_plugins=""
+      login_shell="$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f7 || true)"
+      if [[ -r /usr/share/zsh-autosuggestions/zsh-autosuggestions.zsh ]]; then
+        zsh_plugins+="autosuggestions"
+      fi
+      if [[ -r /usr/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh ]]; then
+        if [[ -n "$zsh_plugins" ]]; then
+          zsh_plugins+=" + "
+        fi
+        zsh_plugins+="syntax-highlighting"
+      fi
+      echo "  - Shell       : $(zsh --version) (${zsh_plugins:-plain}, login: ${login_shell:-unknown})"
+    fi
     command -v java         >/dev/null 2>&1 && echo "  - Java        : $(java -version 2>&1 | head -n 1)"
     command -v native-image >/dev/null 2>&1 && echo "  - GraalVM AOT : $(native-image --version 2>&1 | head -n 1)"
     command -v mvn          >/dev/null 2>&1 && echo "  - Maven       : $(mvn -version 2>&1 | head -n 1)"
