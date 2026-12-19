@@ -905,7 +905,7 @@ resolve_target_pnpm_version() {
   # 精确对齐宿主机 pnpm 版本，保证两端 store 与 lockfile 行为 100% 一致
   if command -v mac >/dev/null 2>&1; then
     local host_ver
-    host_ver="$(mac pnpm --version 2>/dev/null | tr -d '\r' | head -n 1 || true)"
+    host_ver="$(mac pnpm --version </dev/null 2>/dev/null | tr -d '\r' | head -n 1 || true)"
     host_ver="${host_ver#v}"
     if [[ "$host_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
       printf '%s\n' "$host_ver"
@@ -1192,7 +1192,7 @@ setup_mac_links() {
       if [[ "$DRY_RUN" -eq 1 ]]; then
         printf '\033[1;36m[DRY ]\033[0m macctl unlink %s\n' "$old_tool"
       else
-        macctl unlink "$old_tool" 2>/dev/null || run_sudo macctl unlink "$old_tool" 2>/dev/null || true
+        macctl unlink "$old_tool" </dev/null 2>/dev/null || run_sudo macctl unlink "$old_tool" </dev/null 2>/dev/null || true
         if [[ -e "/usr/local/bin/${old_tool}" || -L "/usr/local/bin/${old_tool}" ]] && is_managed_bin "/usr/local/bin/${old_tool}"; then
           run_sudo rm -f "/usr/local/bin/${old_tool}"
         fi
@@ -1207,7 +1207,7 @@ setup_mac_links() {
   for tool in $MAC_LINK_TOOLS_STR; do
     [[ -n "$tool" ]] || continue
     # 检查宿主机是否存在该命令
-    if ! mac which "$tool" >/dev/null 2>&1; then
+    if ! mac which "$tool" </dev/null >/dev/null 2>&1; then
       warn "宿主机未找到命令 '${tool}'，跳过 mac link ${tool}"
       continue
     fi
@@ -1233,7 +1233,7 @@ setup_mac_links() {
       if [[ "$DRY_RUN" -eq 1 ]]; then
         printf '\033[1;36m[DRY ]\033[0m macctl link %s\n' "$tool"
       else
-        if macctl link "$tool" 2>/dev/null || run_sudo macctl link "$tool"; then
+        if macctl link "$tool" </dev/null 2>/dev/null || run_sudo macctl link "$tool" </dev/null; then
           record_unique_line "$MAC_LINKS_FILE" "$tool"
           ok "已链接宿主机命令: ${tool}"
         else
@@ -1480,23 +1480,25 @@ do_revert() {
 
   # 2. 撤销本脚本创建的 mac link
   if [[ -f "$MAC_LINKS_FILE" ]] && command -v macctl >/dev/null 2>&1; then
-    local tool
-    while IFS= read -r tool; do
+    local mac_links=() tool
+    mapfile -t mac_links < "$MAC_LINKS_FILE"
+    for tool in "${mac_links[@]}"; do
       [[ -n "$tool" ]] || continue
       if [[ "$DRY_RUN" -eq 1 ]]; then
         printf '\033[1;36m[DRY ]\033[0m macctl unlink %s\n' "$tool"
       else
-        if macctl unlink "$tool" 2>/dev/null || run_sudo macctl unlink "$tool" 2>/dev/null; then
+        if macctl unlink "$tool" </dev/null 2>/dev/null || run_sudo macctl unlink "$tool" </dev/null 2>/dev/null; then
           ok "已取消宿主机命令链接: ${tool}"
         fi
       fi
-    done < "$MAC_LINKS_FILE"
+    done
   fi
 
   # 3. 移除受控的 ~/.local/bin 与 /usr/local/bin 入口（不触碰 agy 等非受控命令）
   if [[ -f "$MANAGED_BINS_FILE" ]]; then
-    local bin_path
-    while IFS= read -r bin_path; do
+    local managed_bins=() bin_path
+    mapfile -t managed_bins < "$MANAGED_BINS_FILE"
+    for bin_path in "${managed_bins[@]}"; do
       [[ -n "$bin_path" ]] || continue
       if [[ -e "$bin_path" || -L "$bin_path" ]]; then
         if is_managed_bin "$bin_path"; then
@@ -1508,7 +1510,7 @@ do_revert() {
           ok "已移除受控命令入口: ${bin_path}"
         fi
       fi
-    done < "$MANAGED_BINS_FILE"
+    done
   fi
 
   # 4. 清理 Shell、Git、uv、npm、pnpm 配置（仅清理本脚本写入的项，保留用户自定义配置）
