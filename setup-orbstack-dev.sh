@@ -39,6 +39,7 @@ set -euo pipefail
 MAC_USER="${MAC_USER:-}"
 GRAALVM_VERSION="${GRAALVM_VERSION:-25}"
 NODE_VERSION="${NODE_VERSION:-lts}"
+NODE_VERSION_EXPLICIT=0
 PNPM_VERSION="${PNPM_VERSION:-auto}"
 MAVEN_FALLBACK_VERSION="${MAVEN_FALLBACK_VERSION:-3.9.9}"
 MAC_LINK_TOOLS_STR="${MAC_LINK_TOOLS_STR:-gh docker actionlint shellcheck adb fastboot redis-cli}"
@@ -87,7 +88,7 @@ while [[ $# -gt 0 ]]; do
       MAC_USER="$2"; shift 2 ;;
     --node-version)
       [[ $# -ge 2 ]] || { echo "错误: --node-version 需要提供版本号" >&2; exit 1; }
-      NODE_VERSION="$2"; shift 2 ;;
+      NODE_VERSION="$2"; NODE_VERSION_EXPLICIT=1; shift 2 ;;
     --pnpm-version)
       [[ $# -ge 2 ]] || { echo "错误: --pnpm-version 需要提供版本号或 auto" >&2; exit 1; }
       PNPM_VERSION="$2"; shift 2 ;;
@@ -416,9 +417,6 @@ is_managed_bin() {
   elif [[ -f "$path" ]] && grep -qF "$WRAPPER_MARK" "$path" 2>/dev/null; then
     return 0
   fi
-  if [[ -f "$MANAGED_BINS_FILE" ]] && grep -qxF "$path" "$MANAGED_BINS_FILE" 2>/dev/null; then
-    return 0
-  fi
   return 1
 }
 
@@ -692,7 +690,7 @@ install_jdk() {
         need_jdk_install=1
       fi
     elif [[ "$current_id" == "${GRAALVM_VERSION}."* ]]; then
-      ok "SDKMAN GraalVM 已就绪: ${current_id} ($("${JDK_CURRENT_LINK}/bin/java" -version 2>&1 | head -n 1))"
+      ok "SDKMAN GraalVM 已就绪: ${current_id} ($("${JDK_CURRENT_LINK}/bin/java" -version 2>&1 | head -n 1 || true))"
     elif [[ "$SKIP_INSTALL" -eq 0 ]]; then
       log "当前默认 JDK (${current_id:-none}) 非 GraalVM ${GRAALVM_VERSION}，准备安装并切换..."
       need_jdk_install=1
@@ -728,7 +726,7 @@ install_jdk() {
         return 1
       fi
       run_sdk default java "$latest_id"
-      ok "SDKMAN 默认 JDK 已设为: ${latest_id} ($("${JDK_CURRENT_LINK}/bin/java" -version 2>&1 | head -n 1))"
+      ok "SDKMAN 默认 JDK 已设为: ${latest_id} ($("${JDK_CURRENT_LINK}/bin/java" -version 2>&1 | head -n 1 || true))"
 
       # --upgrade 更新同主版本后，自动清理旧版同主版本 graal 释放 ~740 MB 空间
       if [[ "$UPGRADE" -eq 1 && -n "$current_id" && "$current_id" != "$latest_id" && "$current_id" == "${GRAALVM_VERSION}."*-graal ]]; then
@@ -739,7 +737,20 @@ install_jdk() {
     fi
   fi
 
-  # 4.3 在 ~/.local/bin 和 /usr/local/bin 暴露指向 SDKMAN current 的稳定入口（非交互式 Shell 与 AI Agent 同步跟随 sdk default 切换）
+  # 4.3 清理 SDKMAN 临时安装包归档（sdk install 默认保留 tmp/*.zip，单次 GraalVM 约占 ~350 MB）
+  if [[ "$DRY_RUN" -eq 1 && "$need_jdk_install" -eq 1 ]]; then
+    printf '\033[1;36m[DRY ]\033[0m 清理 SDKMAN 临时归档缓存: %s/{tmp,archives}\n' "$SDKMAN_DIR_PATH"
+  elif [[ "$DRY_RUN" -eq 0 ]]; then
+    local sdk_cache_dir
+    for sdk_cache_dir in "${SDKMAN_DIR_PATH}/tmp" "${SDKMAN_DIR_PATH}/archives"; do
+      if [[ -d "$sdk_cache_dir" ]] && [[ -n "$(find "$sdk_cache_dir" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null || true)" ]]; then
+        find "$sdk_cache_dir" -mindepth 1 -delete 2>/dev/null || true
+        ok "已清理 SDKMAN 临时归档缓存: ${sdk_cache_dir}"
+      fi
+    done
+  fi
+
+  # 4.4 在 ~/.local/bin 和 /usr/local/bin 暴露指向 SDKMAN current 的稳定入口（非交互式 Shell 与 AI Agent 同步跟随 sdk default 切换）
   local tool
   for tool in java javac jar jshell native-image; do
     if [[ -x "${JDK_CURRENT_LINK}/bin/${tool}" ]]; then
@@ -1022,17 +1033,44 @@ setup_node_and_pnpm() {
     fi
   fi
 
-  # 6.4 通过 pnpm env 安装/升级官方精简版 Node.js（自带 npm / npx，且缓存复用宿主机 store）
-  if [[ ( -x "${pnpm_bin_dir}/node" || -x "${PNPM_HOME_DIR}/node" ) && "$UPGRADE" -eq 0 ]]; then
-    local existing_node="${pnpm_bin_dir}/node"
-    [[ -x "$existing_node" ]] || existing_node="${PNPM_HOME_DIR}/node"
-    ok "Node.js 已通过 pnpm env 安装: $("${existing_node}" -v)"
+  # 6.4 通过 pnpm env 安装/升级/切换官方精简版 Node.js（自带 npm / npx，且缓存复用宿主机 store）
+  local existing_node="" existing_node_ver="" target_node_norm="" need_node_install=0
+  if [[ -x "${pnpm_bin_dir}/node" ]]; then
+    existing_node="${pnpm_bin_dir}/node"
+  elif [[ -x "${PNPM_HOME_DIR}/node" ]]; then
+    existing_node="${PNPM_HOME_DIR}/node"
+  fi
+
+  if [[ -n "$existing_node" ]]; then
+    existing_node_ver="$("${existing_node}" -v 2>/dev/null | tr -d '\r' | head -n 1 || true)"
+    existing_node_ver="${existing_node_ver#v}"
+    target_node_norm="${NODE_VERSION#v}"
+
+    if [[ "$UPGRADE" -eq 1 ]]; then
+      need_node_install=1
+    elif [[ "$NODE_VERSION_EXPLICIT" -eq 1 || "$target_node_norm" != "lts" ]]; then
+      if [[ "$target_node_norm" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]] \
+        && { [[ "$existing_node_ver" == "$target_node_norm" ]] || [[ "$existing_node_ver" == "${target_node_norm}."* ]]; }; then
+        ok "Node.js 已匹配目标版本 (${NODE_VERSION}): v${existing_node_ver}"
+      elif [[ "$SKIP_INSTALL" -eq 0 ]]; then
+        log "当前 Node.js (v${existing_node_ver}) 与目标版本 (${NODE_VERSION}) 不一致，准备切换..."
+        need_node_install=1
+      else
+        warn "当前 Node.js (v${existing_node_ver}) 与目标版本 (${NODE_VERSION}) 不一致，因 --skip-install 跳过切换。"
+      fi
+    else
+      ok "Node.js 已通过 pnpm env 安装: v${existing_node_ver}"
+    fi
   elif [[ "$SKIP_INSTALL" -eq 0 ]]; then
+    need_node_install=1
+  fi
+
+  if [[ "$need_node_install" -eq 1 ]]; then
     local old_node_rel="" new_node_rel=""
     if [[ -L "${PNPM_HOME_DIR}/nodejs_current" ]]; then
       old_node_rel="$(readlink "${PNPM_HOME_DIR}/nodejs_current" 2>/dev/null || true)"
     fi
-    log "通过 pnpm env 安装/升级官方精简版 Node.js (${NODE_VERSION})..."
+    log "通过 pnpm env 安装/切换官方精简版 Node.js (${NODE_VERSION})..."
     run_cmd "${pnpm_bin_dir}/pnpm" env use --global "$NODE_VERSION"
     if [[ "$DRY_RUN" -eq 0 ]]; then
       local installed_node="${pnpm_bin_dir}/node"
@@ -1043,7 +1081,7 @@ setup_node_and_pnpm() {
       if [[ -L "${PNPM_HOME_DIR}/nodejs_current" ]]; then
         new_node_rel="$(readlink "${PNPM_HOME_DIR}/nodejs_current" 2>/dev/null || true)"
       fi
-      # 升级切换到新版本后自动清理旧版 Node.js 目录，避免模板机堆积多份 ~230 MB Node
+      # 升级/切换到新版本后自动清理旧版 Node.js 目录，避免模板机堆积多份 ~230 MB Node
       if [[ -n "$old_node_rel" && "$old_node_rel" == nodejs/* && "$old_node_rel" != "$new_node_rel" && -d "${PNPM_HOME_DIR}/${old_node_rel}" ]]; then
         rm -rf "${PNPM_HOME_DIR:?}/${old_node_rel:?}"
         ok "已清理旧版 Node.js 目录: ${PNPM_HOME_DIR}/${old_node_rel}"
@@ -1651,10 +1689,10 @@ main() {
       fi
       echo "  - Shell       : $(zsh --version) (${zsh_plugins:-plain}, login: ${login_shell:-unknown})"
     fi
-    command -v java         >/dev/null 2>&1 && echo "  - Java        : $(java -version 2>&1 | head -n 1)"
-    command -v native-image >/dev/null 2>&1 && echo "  - GraalVM AOT : $(native-image --version 2>&1 | head -n 1)"
-    command -v mvn          >/dev/null 2>&1 && echo "  - Maven       : $(mvn -version 2>&1 | head -n 1)"
-    command -v quarkus      >/dev/null 2>&1 && echo "  - Quarkus CLI : $(cd /tmp && quarkus --version 2>&1 | head -n 1) (Linux JVM)"
+    command -v java         >/dev/null 2>&1 && echo "  - Java        : $(java -version 2>&1 | head -n 1 || true)"
+    command -v native-image >/dev/null 2>&1 && echo "  - GraalVM AOT : $(native-image --version 2>&1 | head -n 1 || true)"
+    command -v mvn          >/dev/null 2>&1 && echo "  - Maven       : $(mvn -version 2>&1 | head -n 1 || true)"
+    command -v quarkus      >/dev/null 2>&1 && echo "  - Quarkus CLI : $(cd /tmp && quarkus --version 2>&1 | head -n 1 || true) (Linux JVM)"
     command -v node         >/dev/null 2>&1 && echo "  - Node.js     : $(node -v)"
     command -v pnpm         >/dev/null 2>&1 && echo "  - pnpm        : $(pnpm --version) (store: $(pnpm store path 2>/dev/null || echo 'configured'))"
     command -v uv           >/dev/null 2>&1 && echo "  - uv          : $(uv --version) (cache: $(uv cache dir 2>/dev/null || echo 'configured'))"
