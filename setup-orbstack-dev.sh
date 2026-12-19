@@ -1363,7 +1363,7 @@ if [[ -o interactive ]]; then
   HISTFILE="${HISTFILE:-$HOME/.zsh_history}"
   HISTSIZE=50000
   SAVEHIST=50000
-  setopt HIST_IGNORE_DUPS HIST_IGNORE_SPACE SHARE_HISTORY INC_APPEND_HISTORY
+  setopt HIST_IGNORE_DUPS HIST_IGNORE_SPACE SHARE_HISTORY
 
   autoload -Uz compinit
   if [[ -f "$HOME/.zcompdump" ]]; then
@@ -1439,7 +1439,7 @@ setup_default_zsh() {
   target_user="$(id -un)"
   current_shell="$(getent passwd "$target_user" 2>/dev/null | cut -d: -f7 || true)"
 
-  if [[ "$current_shell" == "$zsh_bin" || "$(basename "${current_shell:-}")" == "zsh" ]]; then
+  if [[ "$current_shell" == "$zsh_bin" || "$current_shell" == */zsh ]]; then
     ok "默认登录 Shell 已是 zsh: ${current_shell}"
     return 0
   fi
@@ -1455,7 +1455,7 @@ setup_default_zsh() {
   fi
 
   log "切换用户 ${target_user} 的默认登录 Shell: ${current_shell:-unknown} -> ${zsh_bin}"
-  if run_sudo chsh -s "$zsh_bin" "$target_user"; then
+  if run_sudo chsh -s "$zsh_bin" "$target_user" </dev/null; then
     ok "默认登录 Shell 已切换为: ${zsh_bin}（新终端自动生效，当前终端可执行: exec zsh）"
   else
     warn "切换默认 Shell 失败，可手动执行: sudo chsh -s ${zsh_bin} ${target_user}"
@@ -1524,7 +1524,7 @@ do_revert() {
     target_user="$(id -un)"
     current_shell="$(getent passwd "$target_user" 2>/dev/null | cut -d: -f7 || true)"
     if [[ -n "$orig_shell" && -x "$orig_shell" && "$current_shell" != "$orig_shell" ]]; then
-      if run_sudo chsh -s "$orig_shell" "$target_user"; then
+      if run_sudo chsh -s "$orig_shell" "$target_user" </dev/null; then
         ok "已还原默认登录 Shell: ${current_shell:-unknown} -> ${orig_shell}"
       else
         warn "还原默认登录 Shell 失败，可手动执行: sudo chsh -s ${orig_shell} ${target_user}"
