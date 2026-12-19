@@ -1381,12 +1381,6 @@ esac
 if [ -d "${mac_uv_cache}" ]; then
   export UV_CACHE_DIR="${mac_uv_cache}"
 fi
-
-# 5. 常用宿主机命令别名（仅交互式 bash/zsh 生效；其他宿主机工具通过 mac link 白名单或手动 mac <cmd> 调用）
-if [ -n "\${BASH_VERSION:-}\${ZSH_VERSION:-}" ]; then
-  alias mgit='mac git'
-  alias mbrew='mac brew'
-fi
 EOF
 )
 
@@ -1396,7 +1390,7 @@ EOF
   if [[ "$INSTALL_ZSH" -eq 1 ]] && { command -v zsh >/dev/null 2>&1 || [[ "$DRY_RUN" -eq 1 ]]; }; then
     local zsh_interactive_block zshrc_block
     zsh_interactive_block=$(cat <<'EOF'
-# 6. Zsh 交互式体验（历史持久化 + 补全 + autosuggestions + syntax-highlighting）
+# 5. Zsh 交互式体验（历史持久化 + 补全 + autosuggestions + syntax-highlighting）
 if [[ -o interactive ]]; then
   HISTFILE="${HISTFILE:-$HOME/.zsh_history}"
   HISTSIZE=50000
@@ -1596,8 +1590,6 @@ do_revert() {
   local path
   for path in \
     "${SDKMAN_DIR_PATH}" \
-    "${HOME}/.local/share/jdk-current" \
-    "${HOME}/.local/share/graalvm-"* \
     "${HOME}/.local/share/maven" \
     "${PNPM_HOME_DIR}" \
     "${HOME}/.local/bin/uv" \
