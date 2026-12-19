@@ -807,7 +807,7 @@ setup_maven_and_gradle() {
     mvn_wrapper=$(cat <<EOF
 #!/usr/bin/env sh
 ${WRAPPER_MARK}
-if [ -z "\${JAVA_HOME:-}" ] && [ -d "${JDK_CURRENT_LINK}/bin" ]; then
+if { [ -z "\${JAVA_HOME:-}" ] || [ ! -x "\${JAVA_HOME}/bin/java" ]; } && [ -d "${JDK_CURRENT_LINK}/bin" ]; then
   export JAVA_HOME="${JDK_CURRENT_LINK}"
   export GRAALVM_HOME="\$JAVA_HOME"
 fi
@@ -837,7 +837,7 @@ EOF
     gradle_wrapper=$(cat <<EOF
 #!/usr/bin/env sh
 ${WRAPPER_MARK}
-if [ -z "\${JAVA_HOME:-}" ] && [ -d "${JDK_CURRENT_LINK}/bin" ]; then
+if { [ -z "\${JAVA_HOME:-}" ] || [ ! -x "\${JAVA_HOME}/bin/java" ]; } && [ -d "${JDK_CURRENT_LINK}/bin" ]; then
   export JAVA_HOME="${JDK_CURRENT_LINK}"
   export GRAALVM_HOME="\$JAVA_HOME"
 fi
@@ -867,7 +867,7 @@ EOF
     quarkus_wrapper=$(cat <<EOF
 #!/usr/bin/env sh
 ${WRAPPER_MARK}
-if [ -z "\${JAVA_HOME:-}" ] && [ -d "${JDK_CURRENT_LINK}/bin" ]; then
+if { [ -z "\${JAVA_HOME:-}" ] || [ ! -x "\${JAVA_HOME}/bin/java" ]; } && [ -d "${JDK_CURRENT_LINK}/bin" ]; then
   export JAVA_HOME="${JDK_CURRENT_LINK}"
   export GRAALVM_HOME="\$JAVA_HOME"
 fi
@@ -1652,7 +1652,7 @@ main() {
     command -v java         >/dev/null 2>&1 && echo "  - Java        : $(java -version 2>&1 | head -n 1)"
     command -v native-image >/dev/null 2>&1 && echo "  - GraalVM AOT : $(native-image --version 2>&1 | head -n 1)"
     command -v mvn          >/dev/null 2>&1 && echo "  - Maven       : $(mvn -version 2>&1 | head -n 1)"
-    command -v quarkus      >/dev/null 2>&1 && echo "  - Quarkus CLI : $(quarkus --version 2>&1 | head -n 1) (Linux JVM)"
+    command -v quarkus      >/dev/null 2>&1 && echo "  - Quarkus CLI : $(cd /tmp && quarkus --version 2>&1 | head -n 1) (Linux JVM)"
     command -v node         >/dev/null 2>&1 && echo "  - Node.js     : $(node -v)"
     command -v pnpm         >/dev/null 2>&1 && echo "  - pnpm        : $(pnpm --version) (store: $(pnpm store path 2>/dev/null || echo 'configured'))"
     command -v uv           >/dev/null 2>&1 && echo "  - uv          : $(uv --version) (cache: $(uv cache dir 2>/dev/null || echo 'configured'))"
