@@ -20,7 +20,7 @@ set -euo pipefail
 #      - Python：极简 python3 + 独立单文件版 uv（共享宿主机缓存）
 #      - 交互式 Shell：默认安装并切换至轻量 zsh + zsh-autosuggestions + zsh-syntax-highlighting（支持 --no-zsh 跳过）
 #   3. 任何环境下都能稳定使用：
-#      - 同步配置 ~/.zshrc、~/.bashrc、~/.profile、/etc/profile.d/、
+#      - 同步配置 ~/.zshenv、~/.zshrc、~/.bashrc、~/.profile、/etc/profile.d/、
 #        ~/.config/uv/uv.toml、~/.config/pnpm/rc、~/.npmrc 与 /usr/local/bin 入口
 #      - 交互式 Shell（zsh/bash）、非交互式 sh -c、Git Hooks、AI Agent 全部开箱即用
 #      - 幂等可重复运行，内置 --upgrade 模板机升级与 --dry-run 预览
@@ -1157,12 +1157,34 @@ setup_git_config() {
 }
 
 # ------------------------------------------------------------------------------
-# 9. 全场景 Shell / Profile 环境变量配置（bash / zsh / profile / profile.d）
+# 9. 全场景 Shell / Profile 环境变量配置（zshenv / zshrc / bashrc / profile / profile.d）
 # ------------------------------------------------------------------------------
 setup_shell_profiles() {
   local mac_home="$1"
   local mac_uv_cache
   mac_uv_cache="$(detect_mac_uv_cache "$mac_home")"
+
+  local term_fallback_body zshenv_block
+  term_fallback_body=$(cat <<'EOF'
+case "${TERM:-}" in
+  ""|dumb|emacs|xterm|xterm-256color|screen|screen-256color|linux|vt100|vt220) ;;
+  *)
+    if command -v infocmp >/dev/null 2>&1 \
+      && ! infocmp "$TERM" >/dev/null 2>&1 \
+      && infocmp xterm-256color >/dev/null 2>&1; then
+      export TERM=xterm-256color
+    fi
+    ;;
+esac
+EOF
+)
+  zshenv_block=$(cat <<EOF
+# 终端能力兜底：SSH 透传 xterm-ghostty / xterm-kitty / wezterm / alacritty 等
+# 且本机未安装对应 terminfo 时自动回退为 xterm-256color（早于 /etc/zsh/zshrc 生效，
+# 避免 ZLE、方向键、插件与 TUI 显示错乱）；若已安装对应 terminfo 则原样保留 \$TERM
+${term_fallback_body}
+EOF
+)
 
   local profile_block
   profile_block=$(cat <<EOF
@@ -1208,12 +1230,15 @@ esac
 if [ -d "${mac_uv_cache}" ]; then
   export UV_CACHE_DIR="${mac_uv_cache}"
 fi
+
+# 5. 终端能力兜底（SSH 透传缺失 terminfo 的 TERM 时自动回退为 xterm-256color）
+${term_fallback_body}
 EOF
 )
 
   local interactive_aliases_block
   interactive_aliases_block=$(cat <<'EOF'
-# 5. 交互式常用别名与配色（bash / zsh 通用）
+# 6. 交互式常用别名与配色（bash / zsh 通用）
 case $- in
   *i*)
     if command -v dircolors >/dev/null 2>&1 && [ -z "${LS_COLORS:-}" ]; then
@@ -1241,7 +1266,7 @@ EOF
   if [[ "$INSTALL_ZSH" -eq 1 ]] && { command -v zsh >/dev/null 2>&1 || [[ "$DRY_RUN" -eq 1 ]]; }; then
     local zsh_interactive_block zshrc_block
     zsh_interactive_block=$(cat <<'EOF'
-# 6. Zsh 交互式体验（历史持久化 + 补全 + autosuggestions + syntax-highlighting）
+# 7. Zsh 交互式体验（历史持久化 + 补全 + autosuggestions + syntax-highlighting）
 if [[ -o interactive ]]; then
   HISTFILE="${HISTFILE:-$HOME/.zsh_history}"
   HISTSIZE=50000
@@ -1273,24 +1298,33 @@ if [[ -o interactive ]]; then
   bindkey '^[OA' history-beginning-search-backward
   bindkey '^[OB' history-beginning-search-forward
 
-  if [[ -z "${PROMPT:-}" || "${PROMPT}" == "%m%# " ]]; then
-    PROMPT='%F{green}%n@%m%f:%F{blue}%~%f%# '
-  fi
+  if [[ "${TERM:-}" != "dumb" ]]; then
+    if [[ -z "${PROMPT:-}" || "${PROMPT}" == "%m%# " ]]; then
+      PROMPT='%F{green}%n@%m%f:%F{blue}%~%f%# '
+    fi
 
-  if [[ -r /usr/share/zsh-autosuggestions/zsh-autosuggestions.zsh ]]; then
-    source /usr/share/zsh-autosuggestions/zsh-autosuggestions.zsh
-  fi
-  # zsh-syntax-highlighting 必须放在最后加载
-  if [[ -r /usr/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh ]]; then
-    source /usr/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh
+    if [[ -r /usr/share/zsh-autosuggestions/zsh-autosuggestions.zsh ]]; then
+      source /usr/share/zsh-autosuggestions/zsh-autosuggestions.zsh
+    fi
+    # zsh-syntax-highlighting 必须放在最后加载
+    if [[ -r /usr/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh ]]; then
+      source /usr/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh
+    fi
   fi
 fi
 EOF
 )
     zshrc_block="${bashrc_block}"$'\n\n'"${zsh_interactive_block}"
+    # ~/.zshenv 早于 /etc/zsh/zshrc 加载，确保系统级 terminfo 键位与 smkx/rmkx 在 SSH 登录后正常初始化
+    upsert_managed_block "${HOME}/.zshenv" "$zshenv_block" 0
     upsert_managed_block "${HOME}/.zshrc" "$zshrc_block" 0
-  elif [[ -f "${HOME}/.zshrc" ]]; then
-    upsert_managed_block "${HOME}/.zshrc" "$bashrc_block" 0
+  else
+    if [[ -f "${HOME}/.zshenv" ]]; then
+      upsert_managed_block "${HOME}/.zshenv" "$zshenv_block" 0
+    fi
+    if [[ -f "${HOME}/.zshrc" ]]; then
+      upsert_managed_block "${HOME}/.zshrc" "$bashrc_block" 0
+    fi
   fi
 
   # 同步写入 /etc/profile.d，覆盖登录 Shell
