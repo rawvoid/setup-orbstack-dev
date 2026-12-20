@@ -45,6 +45,7 @@ exec zsh
 | **纯 Java CLI** | 自动探测宿主机 SDKMAN / Homebrew 的 `mvn` / `gradle` / `quarkus` | 通过 Linux 包装脚本跑在 **Linux 原生 GraalVM** 上，0 MB 占用且自动随宿主机升级（宿主机无 Maven 时兜底下载 ~9 MB 官方包） |
 | **宿主机白名单 CLI** | `mac link` + `/usr/local/bin` 软链 | 默认 `gh`、`docker`、`actionlint`、`shellcheck`、`adb`、`fastboot`、`redis-cli`；**不追加** Homebrew 目录到 `PATH`，避免构建脚本误命中 macOS 工具。<br>注：`mac link` 位于全 VM 共享卷 `/opt/orbstack-guest/data/bin/cmdlinks`（跨所有 OrbStack Linux VM 生效且 `PATH` 优先级高于 `/usr/local/bin` 与 `/usr/bin`），脚本只增不自动 `unlink`，调整 `--mac-links` 仅清理本机 `/usr/local/bin` 入口，不影响其他虚拟机 |
 | **Git 配置与鉴权** | Linux 原生 `git` + `[include]` 宿主机 `.gitconfig` | 保留 Linux 速度/路径/hooks；HTTPS 走 `!gh auth git-credential` 复用 macOS Keychain，SSH 走 OrbStack 自动转发 |
+| **Antigravity 规则与 Skill** | `~/.gemini/{AGENTS,GEMINI}.md` 软链 + `~/.gemini/config/{rules,skills}.json` | 仅聚焦 `~/.gemini` 公共模块，宿主机保留单一事实源（非空 `AGENTS.md`/`GEMINI.md` 按需软链，`config/rules` 与 `config/skills` 通过官方原生 manifest 合并注册，不覆盖已有条目），覆盖 macOS App / CLI / IDE 插件与全部 OrbStack 虚拟机 |
 
 ### 2. Linux 原生精简运行时
 

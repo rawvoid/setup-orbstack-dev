@@ -14,6 +14,8 @@ set -euo pipefail
 #        注意 `mac link` 位于全 VM 共享卷（/opt/orbstack-guest/data/bin/cmdlinks），脚本只增不自动 unlink 以免影响其他虚拟机
 #      - Git 配置与鉴权：保留 Linux 原生 git，[include] 继承宿主机 .gitconfig，
 #        HTTPS 自动复用宿主机 gh Keychain，SSH 自动复用 OrbStack SSH Agent 转发
+#      - Antigravity 全局定制：软链共享宿主机非空 ~/.gemini/{AGENTS,GEMINI}.md，
+#        并通过原生 ~/.gemini/config/{rules,skills}.json 引用宿主机对应目录（宿主机为单一事实源）
 #   2. 极致精简 Linux 原生核心运行时（告别 APT 依赖膨胀）：
 #      - Java：Linux 独立 SDKMAN 管理 Oracle GraalVM 25（默认含 gcc/make/zlib1g-dev，开箱支持 native-image，随时 sdk 切换多版本）
 #      - Node/pnpm：独立单文件版 pnpm（精确对齐宿主机版本）+ `pnpm env` 管理官方精简 Node.js（零 Debian npm 垃圾包）
@@ -1157,7 +1159,106 @@ setup_git_config() {
 }
 
 # ------------------------------------------------------------------------------
-# 9. 全场景 Shell / Profile 环境变量配置（zshenv / zshrc / bashrc / profile / profile.d）
+# 9. Antigravity 全局规则与 Skill 共享（宿主机保留单一事实源，仅聚焦 ~/.gemini）
+# ------------------------------------------------------------------------------
+antigravity_manifest_has_path() {
+  local manifest_json="$1"
+  local target_dir="$2"
+  [[ -s "$manifest_json" ]] || return 1
+  command -v jq >/dev/null 2>&1 || return 1
+  jq -e --arg dir "$target_dir" 'type == "object" and (.entries | type == "array") and any(.entries[]; type == "object" and (.path | type == "string") and ((.path | sub("/+$"; "")) == ($dir | sub("/+$"; ""))))' "$manifest_json" >/dev/null 2>&1
+}
+
+upsert_antigravity_manifest_json() {
+  local manifest_json="$1"
+  local target_dir="$2"
+  local label="$3"
+
+  if ! command -v jq >/dev/null 2>&1; then
+    if [[ "$DRY_RUN" -eq 1 && "$SKIP_INSTALL" -eq 0 ]]; then
+      printf '\033[1;36m[DRY ]\033[0m 更新 %s，注册宿主机目录: %s\n' "$manifest_json" "$target_dir"
+      return 0
+    fi
+    warn "未检测到 jq，跳过更新 ${manifest_json}"
+    return 0
+  fi
+
+  local exists_nonempty=0
+  if [[ -s "$manifest_json" ]]; then
+    exists_nonempty=1
+    if ! jq -e 'type == "object" and (.entries == null or (.entries | type == "array"))' "$manifest_json" >/dev/null 2>&1; then
+      warn "检测到现有 ${manifest_json} 格式无效（需为含 entries 数组的 JSON 对象），跳过自动更新以避免覆盖"
+      return 0
+    fi
+    if antigravity_manifest_has_path "$manifest_json" "$target_dir"; then
+      ok "Antigravity ${label} 已包含宿主机目录（无需修改）: ${target_dir}"
+      return 0
+    fi
+  fi
+
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    printf '\033[1;36m[DRY ]\033[0m 更新 %s，注册宿主机目录: %s\n' "$manifest_json" "$target_dir"
+    return 0
+  fi
+
+  local cfg_dir tmp_file
+  cfg_dir="$(dirname "$manifest_json")"
+  mkdir -p "$cfg_dir"
+  tmp_file="$(mktemp "${cfg_dir}/.$(basename "$manifest_json").XXXXXX")"
+
+  if [[ "$exists_nonempty" -eq 1 ]]; then
+    if ! jq --arg dir "$target_dir" '.entries = ((.entries // []) + [{"path": $dir}])' "$manifest_json" > "$tmp_file"; then
+      rm -f "$tmp_file"
+      err "更新 ${manifest_json} 失败"
+      return 1
+    fi
+  else
+    if ! jq -n --arg dir "$target_dir" '{entries: [{path: $dir}]}' > "$tmp_file"; then
+      rm -f "$tmp_file"
+      err "生成 ${manifest_json} 失败"
+      return 1
+    fi
+  fi
+
+  mv "$tmp_file" "$manifest_json"
+  ok "已配置 Antigravity ${label}: ${manifest_json} -> ${target_dir}"
+}
+
+setup_antigravity_config() {
+  local mac_home="$1"
+  local mac_gemini_dir="${mac_home}/.gemini"
+
+  if [[ ! -d "$mac_gemini_dir" ]]; then
+    return 0
+  fi
+
+  # 9.1 全局单文件规则：仅软链宿主机实际存在的非空 AGENTS.md / GEMINI.md（忽略 0 字节占位文件）
+  local rule_file
+  for rule_file in AGENTS.md GEMINI.md; do
+    if [[ -f "${mac_gemini_dir}/${rule_file}" && -s "${mac_gemini_dir}/${rule_file}" ]]; then
+      safe_symlink "${mac_gemini_dir}/${rule_file}" "${HOME}/.gemini/${rule_file}" 0
+    fi
+  done
+
+  # 9.2 全局模块化规则目录（按需：仅当宿主机存在 ~/.gemini/config/rules 时通过 rules.json 注册）
+  if [[ -d "${mac_gemini_dir}/config/rules" ]]; then
+    upsert_antigravity_manifest_json "${HOME}/.gemini/config/rules.json" "${mac_gemini_dir}/config/rules" "rules.json"
+  fi
+
+  # 9.3 全局 Skills 目录：通过原生 ~/.gemini/config/skills.json 引用宿主机目录（不软链目录）
+  if [[ -d "${mac_gemini_dir}/config" ]]; then
+    local mac_skills_dir="${mac_gemini_dir}/config/skills"
+    if [[ ! -d "$mac_skills_dir" ]]; then
+      run_cmd mkdir -p "$mac_skills_dir" 2>/dev/null || true
+    fi
+    if [[ -d "$mac_skills_dir" || "$DRY_RUN" -eq 1 ]]; then
+      upsert_antigravity_manifest_json "${HOME}/.gemini/config/skills.json" "$mac_skills_dir" "skills.json"
+    fi
+  fi
+}
+
+# ------------------------------------------------------------------------------
+# 10. 全场景 Shell / Profile 环境变量配置（zshenv / zshrc / bashrc / profile / profile.d）
 # ------------------------------------------------------------------------------
 setup_shell_profiles() {
   local mac_home="$1"
@@ -1373,7 +1474,7 @@ setup_default_zsh() {
 }
 
 # ------------------------------------------------------------------------------
-# 10. 主流程
+# 11. 主流程
 # ------------------------------------------------------------------------------
 main() {
   log "开始配置 OrbStack Linux 极简共享开发环境..."
@@ -1395,6 +1496,7 @@ main() {
   setup_python_uv "$mac_home"
   setup_mac_links
   setup_git_config "$mac_home"
+  setup_antigravity_config "$mac_home"
   setup_shell_profiles "$mac_home"
   setup_default_zsh
 
@@ -1451,6 +1553,16 @@ main() {
     [[ -L "${HOME}/.m2" ]] && echo "  - Maven repo  : ~/.m2 -> $(readlink "${HOME}/.m2")"
     [[ -L "${HOME}/.gradle/caches/modules-2" ]] && echo "  - Gradle deps : ~/.gradle/caches/modules-2 -> $(readlink "${HOME}/.gradle/caches/modules-2")"
     [[ -L "${HOME}/.gradle/wrapper/dists" ]] && echo "  - Gradle dist : ~/.gradle/wrapper/dists -> $(readlink "${HOME}/.gradle/wrapper/dists")"
+    local agy_rule_file
+    for agy_rule_file in AGENTS.md GEMINI.md; do
+      [[ -L "${HOME}/.gemini/${agy_rule_file}" ]] && echo "  - Agy rules   : ~/.gemini/${agy_rule_file} -> $(readlink "${HOME}/.gemini/${agy_rule_file}")"
+    done
+    if antigravity_manifest_has_path "${HOME}/.gemini/config/rules.json" "${mac_home}/.gemini/config/rules"; then
+      echo "  - Agy rules.d : ~/.gemini/config/rules.json -> ${mac_home}/.gemini/config/rules"
+    fi
+    if antigravity_manifest_has_path "${HOME}/.gemini/config/skills.json" "${mac_home}/.gemini/config/skills"; then
+      echo "  - Agy skills  : ~/.gemini/config/skills.json -> ${mac_home}/.gemini/config/skills"
+    fi
     echo
     echo "提示：代码库位于宿主机 /Users/... 时，如在同一项目交替在 macOS 与 Linux 运行 Python/Node，"
     echo "      共享缓存完全安全；若需隔离 Linux 专属虚拟环境，可按需设置 UV_PROJECT_ENVIRONMENT=.venv-linux。"
