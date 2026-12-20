@@ -9,8 +9,9 @@ set -euo pipefail
 #      - 跨平台依赖缓存：Maven (.m2)、Gradle (modules-2 + wrapper/dists)、
 #        pnpm store (Library/pnpm/store)、npm cache (.npm)、uv cache (.cache/uv)
 #      - 纯 Java 构建工具：优先直接复用宿主机 SDKMAN / Homebrew 的 Maven / Gradle / Quarkus（跑在 Linux JVM）
-#      - 宿主机 CLI 与登录态：仅通过 `mac link` 精准白名单全局链接（默认 gh/docker/actionlint/shellcheck/adb/fastboot/redis-cli），
-#        不把宿主机 Homebrew 目录塞进 PATH，避免构建脚本或工具误命中 macOS 侧二进制
+#      - 宿主机 CLI 与登录态：仅通过 `mac link` 精准白名单链接（默认 gh/docker/actionlint/shellcheck/adb/fastboot/redis-cli），
+#        不把宿主机 Homebrew 目录塞进 PATH，避免构建脚本或工具误命中 macOS 侧二进制；
+#        注意 `mac link` 位于全 VM 共享卷（/opt/orbstack-guest/data/bin/cmdlinks），脚本只增不自动 unlink 以免影响其他虚拟机
 #      - Git 配置与鉴权：保留 Linux 原生 git，[include] 继承宿主机 .gitconfig，
 #        HTTPS 自动复用宿主机 gh Keychain，SSH 自动复用 OrbStack SSH Agent 转发
 #   2. 极致精简 Linux 原生核心运行时（告别 APT 依赖膨胀）：
@@ -22,7 +23,7 @@ set -euo pipefail
 #      - 同步配置 ~/.zshrc、~/.bashrc、~/.profile、/etc/profile.d/、
 #        ~/.config/uv/uv.toml、~/.config/pnpm/rc、~/.npmrc 与 /usr/local/bin 入口
 #      - 交互式 Shell（zsh/bash）、非交互式 sh -c、Git Hooks、AI Agent 全部开箱即用
-#      - 幂等可重复运行，内置 --upgrade 模板机升级、--dry-run 预览与 --revert 无损还原
+#      - 幂等可重复运行，内置 --upgrade 模板机升级与 --dry-run 预览
 #
 # 用法：
 #   chmod +x ~/setup-orbstack-dev.sh
@@ -33,7 +34,6 @@ set -euo pipefail
 #   ~/setup-orbstack-dev.sh --no-zsh               # 保持原默认 Shell，不安装与切换 zsh
 #   ~/setup-orbstack-dev.sh --skip-install         # 跳过安装，仅刷新软链、缓存与配置
 #   ~/setup-orbstack-dev.sh --dry-run              # 预览所有动作而不实际修改
-#   ~/setup-orbstack-dev.sh --revert               # 无损还原脚本创建的配置与链接
 # ==============================================================================
 
 MAC_USER="${MAC_USER:-}"
@@ -48,12 +48,7 @@ INSTALL_ZSH=1
 SKIP_INSTALL=0
 UPGRADE=0
 DRY_RUN=0
-REVERT=0
 
-STATE_DIR="${HOME}/.local/share/orbstack-dev-env"
-MANAGED_BINS_FILE="${STATE_DIR}/managed-bins.txt"
-MAC_LINKS_FILE="${STATE_DIR}/mac-links.txt"
-ORIG_SHELL_FILE="${STATE_DIR}/orig-shell.txt"
 SDKMAN_DIR_PATH="${HOME}/.sdkman"
 JDK_CURRENT_LINK="${SDKMAN_DIR_PATH}/candidates/java/current"
 PNPM_HOME_DIR="${HOME}/.local/share/pnpm"
@@ -62,6 +57,7 @@ PROFILE_D_FILE="/etc/profile.d/orbstack-dev-env.sh"
 BLOCK_START="# >>> orbstack-dev-env >>>"
 BLOCK_END="# <<< orbstack-dev-env <<<"
 WRAPPER_MARK="# managed-by: orbstack-dev-env"
+ACTIVE_MAC_LINKS=()
 
 usage() {
   cat <<'EOF'
@@ -71,12 +67,11 @@ usage() {
   --mac-user <name>            指定 macOS 用户名（默认自动探测）
   --node-version <ver>         指定通过 pnpm env 安装的 Node 版本（默认: lts）
   --pnpm-version <ver|auto>    指定 pnpm 版本（默认: auto，精确对齐宿主机版本以共享 store）
-  --mac-links "<cmd1 cmd2>"    指定通过 mac link 链接的宿主机白名单命令（默认: "gh docker actionlint shellcheck adb fastboot redis-cli"）
+  --mac-links "<cmd1 cmd2>"    指定通过 mac link 链接的宿主机白名单命令（全 VM 共享，只增不自动 unlink；默认: "gh docker actionlint shellcheck adb fastboot redis-cli"）
   --no-zsh                     跳过安装与切换 zsh（保持当前默认登录 Shell）
   --upgrade                    升级 APT 与已安装的 GraalVM / Node / pnpm(对齐宿主机) / uv 并清理旧版（适合模板机维护）
   --skip-install               跳过软件安装，仅配置软链、共享缓存、Git 与环境变量
   --dry-run                    仅打印将要执行的操作，不做任何修改
-  --revert                     无损还原脚本创建的所有软链、配置、mac link 与用户级工具
   -h, --help                   显示帮助信息
 EOF
 }
@@ -103,8 +98,6 @@ while [[ $# -gt 0 ]]; do
       SKIP_INSTALL=1; shift ;;
     --dry-run)
       DRY_RUN=1; shift ;;
-    --revert)
-      REVERT=1; shift ;;
     -h|--help)
       usage; exit 0 ;;
     *)
@@ -140,33 +133,6 @@ run_sudo() {
   else
     sudo "$@"
   fi
-}
-
-ensure_state_dir() {
-  [[ "$DRY_RUN" -eq 1 ]] && return 0
-  mkdir -p "$STATE_DIR"
-  touch "$MANAGED_BINS_FILE" "$MAC_LINKS_FILE"
-}
-
-record_unique_line() {
-  local file="$1"
-  local value="$2"
-  [[ "$DRY_RUN" -eq 1 ]] && return 0
-  ensure_state_dir
-  if ! grep -qxF "$value" "$file" 2>/dev/null; then
-    printf '%s\n' "$value" >> "$file"
-  fi
-}
-
-remove_recorded_line() {
-  local file="$1"
-  local value="$2"
-  [[ "$DRY_RUN" -eq 1 ]] && return 0
-  [[ -f "$file" ]] || return 0
-  local tmp_file
-  tmp_file="$(mktemp)"
-  grep -vxF "$value" "$file" > "$tmp_file" || true
-  mv "$tmp_file" "$file"
 }
 
 # ------------------------------------------------------------------------------
@@ -263,35 +229,6 @@ safe_symlink() {
   ok "已建立软链: ${dst} -> ${src}"
 }
 
-# 安全移除由本脚本管理的软链（绝不误删宿主机内容），若有 .bak 备份则尝试恢复
-safe_unlink_mac_symlink() {
-  local dst="$1"
-  local mac_home="$2"
-
-  if [[ -L "$dst" ]]; then
-    local target
-    target="$(readlink "$dst")"
-    if [[ -z "$mac_home" || "$target" == "${mac_home}"* || "$target" == "/Users/"* || "$target" == "/mnt/mac/Users/"* ]]; then
-      run_cmd unlink "$dst"
-      ok "已移除软链: ${dst} (原指向 ${target})"
-      # 查找最近一次备份并恢复（纯 bash 比较，避免 ls 解析文件名隐患）
-      local latest_bak="" bak
-      for bak in "${dst}.bak."*; do
-        [[ -e "$bak" || -L "$bak" ]] || continue
-        if [[ -z "$latest_bak" || "$bak" -nt "$latest_bak" ]]; then
-          latest_bak="$bak"
-        fi
-      done
-      if [[ -n "$latest_bak" ]]; then
-        run_cmd mv "$latest_bak" "$dst"
-        ok "已恢复原备份: ${latest_bak} -> ${dst}"
-      fi
-    else
-      warn "跳过非宿主机软链: ${dst} -> ${target}"
-    fi
-  fi
-}
-
 # 幂等写入带标记的配置块（支持普通文件或 sudo 系统文件）
 upsert_managed_block() {
   local target_file="$1"
@@ -351,39 +288,6 @@ upsert_managed_block() {
   ok "已更新配置: ${target_file}"
 }
 
-remove_managed_block() {
-  local target_file="$1"
-
-  [[ -f "$target_file" ]] || return 0
-  grep -qF "$BLOCK_START" "$target_file" || return 0
-
-  if [[ "$DRY_RUN" -eq 1 ]]; then
-    printf '\033[1;36m[DRY ]\033[0m 移除配置块: %s\n' "$target_file"
-    return 0
-  fi
-
-  local tmp_file trimmed
-  tmp_file="$(mktemp)"
-  trimmed="$(mktemp)"
-  awk -v start="$BLOCK_START" -v end="$BLOCK_END" '
-    $0 == start { skip = 1; next }
-    $0 == end   { skip = 0; next }
-    !skip { print }
-  ' "$target_file" > "$tmp_file"
-  awk '
-    { lines[NR] = $0 }
-    END {
-      last = NR
-      while (last > 0 && lines[last] == "") last--
-      for (i = 1; i <= last; i++) print lines[i]
-    }
-  ' "$tmp_file" > "$trimmed"
-
-  cp "$trimmed" "$target_file"
-  rm -f "$tmp_file" "$trimmed"
-  ok "已清理配置块: ${target_file}"
-}
-
 # 清理 pnpm setup 自动追加的 `# pnpm` ... `# pnpm end` 块（统一由本脚本管理）
 strip_pnpm_auto_block() {
   local rc_file="$1"
@@ -429,7 +333,6 @@ install_managed_symlink() {
 
   run_sudo mkdir -p "$(dirname "$dst")"
   run_sudo ln -sfn "$src" "$dst"
-  record_unique_line "$MANAGED_BINS_FILE" "$dst"
 }
 
 # 在 /usr/local/bin 安装受控可执行包装脚本（确保非交互 sh -c 等无 env 场景也能生效）
@@ -459,7 +362,6 @@ install_managed_wrapper() {
   run_sudo cp "$tmp_file" "$dst"
   run_sudo chmod 755 "$dst"
   rm -f "$tmp_file"
-  record_unique_line "$MANAGED_BINS_FILE" "$dst"
 }
 
 # 在 ~/.npmrc 中幂等更新单个键值（不破坏用户已有 registry / auth token）
@@ -479,31 +381,6 @@ upsert_npmrc_kv() {
   awk -v k="$key" 'index($0, k "=") != 1 { print }' "$npmrc" > "$tmp_file"
   printf '%s=%s\n' "$key" "$val" >> "$tmp_file"
   mv "$tmp_file" "$npmrc"
-}
-
-remove_kv_key() {
-  local target_file="$1"
-  local key="$2"
-  [[ -f "$target_file" ]] || return 0
-  if [[ "$DRY_RUN" -eq 1 ]]; then
-    printf '\033[1;36m[DRY ]\033[0m 从 %s 删除 %s\n' "$target_file" "$key"
-    return 0
-  fi
-
-  local tmp_file
-  tmp_file="$(mktemp)"
-  awk -v k="$key" '
-    {
-      line = $0
-      sub(/^[[:space:]]+/, "", line)
-      if (index(line, k "=") == 1 || index(line, k " =") == 1) next
-      print $0
-    }
-  ' "$target_file" > "$tmp_file"
-  mv "$tmp_file" "$target_file"
-  if [[ ! -s "$target_file" ]]; then
-    rm -f "$target_file"
-  fi
 }
 
 # ------------------------------------------------------------------------------
@@ -1162,6 +1039,10 @@ EOF
 
 # ------------------------------------------------------------------------------
 # 8. 宿主机 CLI 链接 (`mac link`) 与 Git 免配置复用
+#    说明：`mac link` 写入 /opt/orbstack-guest/data/bin/cmdlinks，该目录在所有
+#          OrbStack Linux VM 间全局共享且 PATH 优先级高于 /usr/local/bin 与 /usr/bin。
+#          因此本脚本对全局 mac link 采用“只增不自动 unlink”策略，避免单机变更
+#          连带破坏其他虚拟机（尤其是模板机 + orb clone 多 VM 场景）。
 # ------------------------------------------------------------------------------
 setup_mac_links() {
   if ! command -v macctl >/dev/null 2>&1; then
@@ -1170,71 +1051,62 @@ setup_mac_links() {
   fi
 
   local cmdlinks_dir="/opt/orbstack-guest/data/bin/cmdlinks"
+  local mac_link_tools=()
+  read -r -a mac_link_tools <<< "$MAC_LINK_TOOLS_STR" || true
+  local normalized_tools=" ${mac_link_tools[*]:-} "
 
-  # 清理之前由本脚本链接、但已从当前白名单移除的命令（声明式同步）
-  if [[ -f "$MAC_LINKS_FILE" ]]; then
-    local old_links=()
-    mapfile -t old_links < "$MAC_LINKS_FILE"
-    local old_tool
-    for old_tool in "${old_links[@]}"; do
-      [[ -n "$old_tool" ]] || continue
-      case " ${MAC_LINK_TOOLS_STR} " in
-        *" ${old_tool} "*) continue ;;
-      esac
-      log "移除已不在白名单中的宿主机链接: ${old_tool}"
-      if [[ "$DRY_RUN" -eq 1 ]]; then
-        printf '\033[1;36m[DRY ]\033[0m macctl unlink %s\n' "$old_tool"
-      else
-        macctl unlink "$old_tool" </dev/null 2>/dev/null || run_sudo macctl unlink "$old_tool" </dev/null 2>/dev/null || true
-        if [[ -e "/usr/local/bin/${old_tool}" || -L "/usr/local/bin/${old_tool}" ]] && is_managed_bin "/usr/local/bin/${old_tool}"; then
-          run_sudo rm -f "/usr/local/bin/${old_tool}"
-        fi
-        remove_recorded_line "$MAC_LINKS_FILE" "$old_tool"
-        remove_recorded_line "$MANAGED_BINS_FILE" "/usr/local/bin/${old_tool}"
-        ok "已取消链接: ${old_tool}"
-      fi
-    done
-  fi
+  # 清理本机已从当前白名单移除的 /usr/local/bin 软链（不自动执行全局 macctl unlink，避免影响其他 VM）
+  local existing_bin existing_target existing_tool
+  for existing_bin in /usr/local/bin/*; do
+    [[ -L "$existing_bin" ]] || continue
+    existing_target="$(readlink "$existing_bin")"
+    [[ "$existing_target" == "${cmdlinks_dir}/"* ]] || continue
+    existing_tool="$(basename "$existing_bin")"
+    case "$normalized_tools" in
+      *" ${existing_tool} "*) continue ;;
+    esac
+    log "移除本机已不在白名单中的入口: ${existing_bin}（保留全局 mac link）"
+    run_sudo rm -f "$existing_bin"
+    if [[ "$DRY_RUN" -eq 0 ]]; then
+      ok "已移除本机入口: ${existing_bin}（全局 mac link 仍保留以免影响其他 VM，如需全局取消请手动执行: mac unlink ${existing_tool}）"
+    fi
+  done
 
   local tool
-  for tool in $MAC_LINK_TOOLS_STR; do
+  for tool in "${mac_link_tools[@]}"; do
     [[ -n "$tool" ]] || continue
+    case " ${ACTIVE_MAC_LINKS[*]:-} " in
+      *" ${tool} "*) continue ;;
+    esac
     # 检查宿主机是否存在该命令
     if ! mac which "$tool" </dev/null >/dev/null 2>&1; then
       warn "宿主机未找到命令 '${tool}'，跳过 mac link ${tool}"
       continue
     fi
 
-    # 检查是否已存在非 orbstack 管理的同名本地文件
-    if [[ -e "/usr/local/bin/${tool}" && ! -L "/usr/local/bin/${tool}" ]]; then
-      warn "/usr/local/bin/${tool} 已存在独立文件，跳过 mac link ${tool}"
+    # 检查是否已存在非本脚本管理的同名本地命令（独立文件或外部软链）
+    if [[ -e "/usr/local/bin/${tool}" || -L "/usr/local/bin/${tool}" ]] && ! is_managed_bin "/usr/local/bin/${tool}"; then
+      warn "/usr/local/bin/${tool} 已存在非本脚本管理的命令，跳过 mac link ${tool}"
       continue
     fi
 
     if [[ -e "${cmdlinks_dir}/${tool}" || -L "${cmdlinks_dir}/${tool}" ]]; then
-      ok "宿主机命令已链接: ${tool} -> ${cmdlinks_dir}/${tool}"
-      record_unique_line "$MAC_LINKS_FILE" "$tool"
-    elif [[ -L "/usr/local/bin/${tool}" ]]; then
-      local cur
-      cur="$(readlink -f "/usr/local/bin/${tool}" 2>/dev/null || readlink "/usr/local/bin/${tool}")"
-      if [[ "$cur" == *orbstack* ]]; then
-        ok "宿主机命令已链接: ${tool} -> ${cur}"
-        record_unique_line "$MAC_LINKS_FILE" "$tool"
-      fi
+      ok "宿主机命令已全局链接: ${tool} -> ${cmdlinks_dir}/${tool}"
     else
-      log "链接宿主机命令: macctl link ${tool}"
+      log "全局链接宿主机命令: macctl link ${tool}"
       if [[ "$DRY_RUN" -eq 1 ]]; then
         printf '\033[1;36m[DRY ]\033[0m macctl link %s\n' "$tool"
       else
         if macctl link "$tool" </dev/null 2>/dev/null || run_sudo macctl link "$tool" </dev/null; then
-          record_unique_line "$MAC_LINKS_FILE" "$tool"
-          ok "已链接宿主机命令: ${tool}"
+          ok "已全局链接宿主机命令: ${tool}"
         else
           warn "macctl link ${tool} 失败，请手动检查权限或宿主机命令。"
           continue
         fi
       fi
     fi
+
+    ACTIVE_MAC_LINKS+=("$tool")
 
     # 同步暴露到 /usr/local/bin，确保非交互式最小 PATH (如 sh -c / cron / git hooks) 也能找到
     if [[ -e "${cmdlinks_dir}/${tool}" || -L "${cmdlinks_dir}/${tool}" || "$DRY_RUN" -eq 1 ]]; then
@@ -1394,7 +1266,7 @@ EOF
     upsert_managed_block "${HOME}/.zshrc" "$profile_block" 0
   fi
 
-  # 同步写入 /etc/profile.d，覆盖登录 Shell（且 --revert 会完整删除）
+  # 同步写入 /etc/profile.d，覆盖登录 Shell
   upsert_managed_block "$PROFILE_D_FILE" "$profile_block" 1
 }
 
@@ -1431,16 +1303,6 @@ setup_default_zsh() {
     return 0
   fi
 
-  # 首次切换前记录原默认 Shell，供 --revert 无损还原
-  if [[ -n "$current_shell" && ! -f "$ORIG_SHELL_FILE" ]]; then
-    if [[ "$DRY_RUN" -eq 1 ]]; then
-      printf '\033[1;36m[DRY ]\033[0m 记录原默认 Shell (%s) -> %s\n' "$current_shell" "$ORIG_SHELL_FILE"
-    else
-      ensure_state_dir
-      printf '%s\n' "$current_shell" > "$ORIG_SHELL_FILE"
-    fi
-  fi
-
   log "切换用户 ${target_user} 的默认登录 Shell: ${current_shell:-unknown} -> ${zsh_bin}"
   if run_sudo chsh -s "$zsh_bin" "$target_user" </dev/null; then
     ok "默认登录 Shell 已切换为: ${zsh_bin}（新终端自动生效，当前终端可执行: exec zsh）"
@@ -1450,126 +1312,10 @@ setup_default_zsh() {
 }
 
 # ------------------------------------------------------------------------------
-# 10. 一键无损还原模式 (--revert)
-# ------------------------------------------------------------------------------
-do_revert() {
-  log "开始无损还原 OrbStack 开发环境配置（绝不删除 macOS 宿主机数据或非受控文件）..."
-
-  local mac_home=""
-  mac_home="$(detect_mac_home 2>/dev/null || true)"
-
-  # 1. 安全移除跨系统缓存与配置软链
-  safe_unlink_mac_symlink "${HOME}/.m2" "$mac_home"
-  safe_unlink_mac_symlink "${HOME}/.gradle/caches/modules-2" "$mac_home"
-  safe_unlink_mac_symlink "${HOME}/.gradle/wrapper/dists" "$mac_home"
-  safe_unlink_mac_symlink "${HOME}/.gitignore_global" "$mac_home"
-  run_cmd rmdir "${HOME}/.gradle/caches" "${HOME}/.gradle/wrapper" "${HOME}/.gradle" 2>/dev/null || true
-
-  # 2. 撤销本脚本创建的 mac link
-  if [[ -f "$MAC_LINKS_FILE" ]] && command -v macctl >/dev/null 2>&1; then
-    local mac_links=() tool
-    mapfile -t mac_links < "$MAC_LINKS_FILE"
-    for tool in "${mac_links[@]}"; do
-      [[ -n "$tool" ]] || continue
-      if [[ "$DRY_RUN" -eq 1 ]]; then
-        printf '\033[1;36m[DRY ]\033[0m macctl unlink %s\n' "$tool"
-      else
-        if macctl unlink "$tool" </dev/null 2>/dev/null || run_sudo macctl unlink "$tool" </dev/null 2>/dev/null; then
-          ok "已取消宿主机命令链接: ${tool}"
-        fi
-      fi
-    done
-  fi
-
-  # 3. 移除受控的 /usr/local/bin 入口（不触碰非受控命令）
-  if [[ -f "$MANAGED_BINS_FILE" ]]; then
-    local managed_bins=() bin_path
-    mapfile -t managed_bins < "$MANAGED_BINS_FILE"
-    for bin_path in "${managed_bins[@]}"; do
-      [[ -n "$bin_path" ]] || continue
-      if [[ -e "$bin_path" || -L "$bin_path" ]] && is_managed_bin "$bin_path"; then
-        run_sudo rm -f "$bin_path"
-        ok "已移除受控命令入口: ${bin_path}"
-      fi
-    done
-  fi
-
-  # 4. 清理 Shell、Git、uv、npm、pnpm 配置（仅清理本脚本写入的项，保留用户自定义配置）
-  remove_managed_block "${HOME}/.bashrc"
-  remove_managed_block "${HOME}/.profile"
-  remove_managed_block "${HOME}/.zshrc"
-  if [[ -f "${HOME}/.zshrc" && ! -s "${HOME}/.zshrc" ]]; then
-    run_cmd rm -f "${HOME}/.zshrc"
-  fi
-  if [[ -f "$ORIG_SHELL_FILE" ]]; then
-    local orig_shell target_user current_shell
-    orig_shell="$(head -n 1 "$ORIG_SHELL_FILE" 2>/dev/null || true)"
-    target_user="$(id -un)"
-    current_shell="$(getent passwd "$target_user" 2>/dev/null | cut -d: -f7 || true)"
-    if [[ -n "$orig_shell" && -x "$orig_shell" && "$current_shell" != "$orig_shell" ]]; then
-      if run_sudo chsh -s "$orig_shell" "$target_user" </dev/null; then
-        ok "已还原默认登录 Shell: ${current_shell:-unknown} -> ${orig_shell}"
-      else
-        warn "还原默认登录 Shell 失败，可手动执行: sudo chsh -s ${orig_shell} ${target_user}"
-      fi
-    fi
-  fi
-  remove_managed_block "${HOME}/.gitconfig"
-  if [[ -f "${HOME}/.gitconfig" && ! -s "${HOME}/.gitconfig" ]]; then
-    run_cmd rm -f "${HOME}/.gitconfig"
-  fi
-  remove_managed_block "${HOME}/.config/uv/uv.toml"
-  if [[ -f "${HOME}/.config/uv/uv.toml" && ! -s "${HOME}/.config/uv/uv.toml" ]]; then
-    run_cmd rm -f "${HOME}/.config/uv/uv.toml"
-  fi
-  if [[ -f "$PROFILE_D_FILE" ]]; then
-    run_sudo rm -f "$PROFILE_D_FILE"
-    ok "已删除 ${PROFILE_D_FILE}"
-  fi
-
-  remove_kv_key "${HOME}/.npmrc" "cache"
-  if [[ -f "${HOME}/.config/pnpm/rc" ]]; then
-    remove_kv_key "${HOME}/.config/pnpm/rc" "store-dir"
-    remove_kv_key "${HOME}/.config/pnpm/rc" "package-import-method"
-    run_cmd rmdir "${HOME}/.config/pnpm" 2>/dev/null || true
-    ok "已清理 pnpm 共享配置项"
-  fi
-
-  # 5. 移除用户级运行时安装目录
-  local path
-  for path in \
-    "${SDKMAN_DIR_PATH}" \
-    "${HOME}/.local/share/maven" \
-    "${PNPM_HOME_DIR}" \
-    "${HOME}/.local/bin/uv" \
-    "${HOME}/.local/bin/uvx" \
-    "${STATE_DIR}"
-  do
-    if [[ -e "$path" || -L "$path" ]]; then
-      run_cmd rm -rf "$path"
-      ok "已删除: ${path}"
-    fi
-  done
-
-  echo
-  echo "========================================================================"
-  ok "无损还原完成！请重新打开终端或执行: exec bash"
-  echo "提示：系统基础包 (git/zsh/unzip/zip/xz-utils/python3/ripgrep/fd-find/jq/file/less/lsof/patch/tree/netcat-openbsd/sqlite3/rsync/tmux/gcc/make 等) 未自动卸载以免影响其他工具；"
-  echo "      如确认不需要，可手动执行 sudo apt-get purge ... && sudo apt-get autoremove --purge"
-  echo "========================================================================"
-}
-
-# ------------------------------------------------------------------------------
-# 11. 主流程
+# 10. 主流程
 # ------------------------------------------------------------------------------
 main() {
-  if [[ "$REVERT" -eq 1 ]]; then
-    do_revert
-    return 0
-  fi
-
   log "开始配置 OrbStack Linux 极简共享开发环境..."
-  ensure_state_dir
 
   local mac_home
   mac_home="$(detect_mac_home)"
@@ -1638,8 +1384,8 @@ main() {
     command -v pnpm         >/dev/null 2>&1 && echo "  - pnpm        : $(pnpm --version) (store: $(pnpm store path 2>/dev/null || echo 'configured'))"
     command -v uv           >/dev/null 2>&1 && echo "  - uv          : $(uv --version) (cache: $(uv cache dir 2>/dev/null || echo 'configured'))"
     command -v git          >/dev/null 2>&1 && echo "  - Git         : $(git --version) ($(git config user.name 2>/dev/null || echo '?') <$(git config user.email 2>/dev/null || echo '?')>)"
-    if [[ -f "$MAC_LINKS_FILE" && -s "$MAC_LINKS_FILE" ]]; then
-      echo "  - Mac links   : $(tr '\n' ' ' < "$MAC_LINKS_FILE" | sed 's/ *$//')"
+    if [[ ${#ACTIVE_MAC_LINKS[@]} -gt 0 ]]; then
+      echo "  - Mac links   : ${ACTIVE_MAC_LINKS[*]}"
     fi
     [[ -L "${HOME}/.m2" ]] && echo "  - Maven repo  : ~/.m2 -> $(readlink "${HOME}/.m2")"
     [[ -L "${HOME}/.gradle/caches/modules-2" ]] && echo "  - Gradle deps : ~/.gradle/caches/modules-2 -> $(readlink "${HOME}/.gradle/caches/modules-2")"

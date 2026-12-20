@@ -43,7 +43,7 @@ exec zsh
 | **pnpm Store** | `pnpm config set --global store-dir /Users/<user>/Library/pnpm/store` | `package-import-method=auto`；代码放 `/Users/...` 时同文件系统支持硬链接/克隆 |
 | **uv 缓存** | `~/.config/uv/uv.toml` + `UV_CACHE_DIR` → `/Users/<user>/.cache/uv` | 共享纯 Python wheel、元数据与 sdist |
 | **纯 Java CLI** | 自动探测宿主机 SDKMAN / Homebrew 的 `mvn` / `gradle` / `quarkus` | 通过 Linux 包装脚本跑在 **Linux 原生 GraalVM** 上，0 MB 占用且自动随宿主机升级（宿主机无 Maven 时兜底下载 ~9 MB 官方包） |
-| **宿主机白名单 CLI** | `mac link` + `/usr/local/bin` 软链 | 默认 `gh`、`docker`、`actionlint`、`shellcheck`、`adb`、`fastboot`、`redis-cli`；**不追加** Homebrew 目录到 `PATH`，避免构建脚本误命中 macOS 工具 |
+| **宿主机白名单 CLI** | `mac link` + `/usr/local/bin` 软链 | 默认 `gh`、`docker`、`actionlint`、`shellcheck`、`adb`、`fastboot`、`redis-cli`；**不追加** Homebrew 目录到 `PATH`，避免构建脚本误命中 macOS 工具。<br>注：`mac link` 位于全 VM 共享卷 `/opt/orbstack-guest/data/bin/cmdlinks`（跨所有 OrbStack Linux VM 生效且 `PATH` 优先级高于 `/usr/local/bin` 与 `/usr/bin`），脚本只增不自动 `unlink`，调整 `--mac-links` 仅清理本机 `/usr/local/bin` 入口，不影响其他虚拟机 |
 | **Git 配置与鉴权** | Linux 原生 `git` + `[include]` 宿主机 `.gitconfig` | 保留 Linux 速度/路径/hooks；HTTPS 走 `!gh auth git-credential` 复用 macOS Keychain，SSH 走 OrbStack 自动转发 |
 
 ### 2. Linux 原生精简运行时
@@ -52,7 +52,7 @@ exec zsh
 - **Node / pnpm**：独立单文件版 `pnpm`（**精确对齐宿主机版本**，先装成功再清理旧版）+ `pnpm env use --global lts` 管理官方精简 Node.js（零 Debian `npm` 依赖膨胀）。
 - **Python**：轻量 `python3` + 独立单文件版 `uv` / `uvx`。
 - **AI Agent 常用 CLI**：`rg` (`ripgrep`)、`fd` (`fd-find`)、`jq`、`file`、`less`、`lsof`、`patch`、`tree`、`nc`、`sqlite3`、`rsync`、`tmux`。
-- **交互式 Shell**：默认通过系统官方源安装并自动切换为轻量 `zsh` + `zsh-autosuggestions` + `zsh-syntax-highlighting`（含历史持久化、补全与常用键位修复，无需 Oh My Zsh，启动约 ~20 ms）；同时保留 `~/.bashrc` 与 `/etc/profile.d`，对 AI Agent 与非交互脚本零影响，且支持 `--no-zsh` 跳过、`--revert` 自动切回原 Shell。
+- **交互式 Shell**：默认通过系统官方源安装并自动切换为轻量 `zsh` + `zsh-autosuggestions` + `zsh-syntax-highlighting`（含历史持久化、补全与常用键位修复，无需 Oh My Zsh，启动约 ~20 ms）；同时保留 `~/.bashrc` 与 `/etc/profile.d`，对 AI Agent 与非交互脚本零影响，且支持 `--no-zsh` 跳过。
 
 ---
 
@@ -62,12 +62,11 @@ exec zsh
 --mac-user <name>            指定 macOS 用户名（默认自动探测）
 --node-version <ver>         指定通过 pnpm env 安装的 Node 版本（默认: lts）
 --pnpm-version <ver|auto>    指定 pnpm 版本（默认: auto，精确对齐宿主机版本）
---mac-links "<cmd1 cmd2>"    指定通过 mac link 链接的宿主机白名单命令
+--mac-links "<cmd1 cmd2>"    指定通过 mac link 链接的宿主机白名单命令（全 VM 共享，只增不自动 unlink）
 --no-zsh                     跳过安装与切换 zsh（保持当前默认登录 Shell）
 --upgrade                    模板机升级：更新 APT / GraalVM / Node / pnpm(对齐宿主机) / uv 并清理旧版
 --skip-install               跳过软件安装，仅刷新软链、缓存、Git 与环境变量
 --dry-run                    预览所有操作，不做实际修改
---revert                     无损还原脚本创建的所有软链、配置、mac link 与用户级工具
 ```
 
 ### 升级 GraalVM 主版本
