@@ -1211,13 +1211,37 @@ fi
 EOF
 )
 
-  upsert_managed_block "${HOME}/.bashrc" "$profile_block" 0
+  local interactive_aliases_block
+  interactive_aliases_block=$(cat <<'EOF'
+# 5. 交互式常用别名与配色（bash / zsh 通用）
+case $- in
+  *i*)
+    if command -v dircolors >/dev/null 2>&1 && [ -z "${LS_COLORS:-}" ]; then
+      if [ -r "$HOME/.dircolors" ]; then
+        eval "$(dircolors -b "$HOME/.dircolors")"
+      else
+        eval "$(dircolors -b)"
+      fi
+    fi
+    alias ls='ls --color=auto'
+    alias ll='ls -lah --color=auto --group-directories-first --time-style=long-iso'
+    alias la='ls -A --color=auto'
+    alias grep='grep --color=auto'
+    ;;
+esac
+EOF
+)
+
+  local bashrc_block
+  bashrc_block="${profile_block}"$'\n\n'"${interactive_aliases_block}"
+
+  upsert_managed_block "${HOME}/.bashrc" "$bashrc_block" 0
   upsert_managed_block "${HOME}/.profile" "$profile_block" 0
 
   if [[ "$INSTALL_ZSH" -eq 1 ]] && { command -v zsh >/dev/null 2>&1 || [[ "$DRY_RUN" -eq 1 ]]; }; then
     local zsh_interactive_block zshrc_block
     zsh_interactive_block=$(cat <<'EOF'
-# 5. Zsh 交互式体验（历史持久化 + 补全 + autosuggestions + syntax-highlighting）
+# 6. Zsh 交互式体验（历史持久化 + 补全 + autosuggestions + syntax-highlighting）
 if [[ -o interactive ]]; then
   HISTFILE="${HISTFILE:-$HOME/.zsh_history}"
   HISTSIZE=50000
@@ -1229,6 +1253,9 @@ if [[ -o interactive ]]; then
     compinit -C
   else
     compinit -i
+  fi
+  if [[ -n "${LS_COLORS:-}" ]]; then
+    zstyle ':completion:*:default' list-colors "${(s.:.)LS_COLORS}"
   fi
 
   bindkey -e
@@ -1260,10 +1287,10 @@ if [[ -o interactive ]]; then
 fi
 EOF
 )
-    zshrc_block="${profile_block}"$'\n\n'"${zsh_interactive_block}"
+    zshrc_block="${bashrc_block}"$'\n\n'"${zsh_interactive_block}"
     upsert_managed_block "${HOME}/.zshrc" "$zshrc_block" 0
   elif [[ -f "${HOME}/.zshrc" ]]; then
-    upsert_managed_block "${HOME}/.zshrc" "$profile_block" 0
+    upsert_managed_block "${HOME}/.zshrc" "$bashrc_block" 0
   fi
 
   # 同步写入 /etc/profile.d，覆盖登录 Shell
