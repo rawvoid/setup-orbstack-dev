@@ -19,7 +19,7 @@ set -euo pipefail
 #   2. 极致精简 Linux 原生核心运行时（告别 APT 依赖膨胀）：
 #      - Java：Linux 独立 SDKMAN 管理 Oracle GraalVM 25（默认含 gcc/make/zlib1g-dev，开箱支持 native-image，随时 sdk 切换多版本）
 #      - Node/pnpm：独立单文件版 pnpm（精确对齐宿主机版本）+ `pnpm env` 管理官方精简 Node.js（零 Debian npm 垃圾包）
-#      - Python：极简 python3 + 独立单文件版 uv（共享宿主机缓存）
+#      - Python：python3 + python3-venv + python3-yaml + 独立单文件版 uv（共享宿主机缓存）
 #      - 交互式 Shell：默认安装并切换至轻量 zsh + zsh-autosuggestions + zsh-syntax-highlighting（支持 --no-zsh 跳过）
 #   3. 任何环境下都能稳定使用：
 #      - 同步配置 ~/.zshenv、~/.zshrc、~/.bashrc、~/.profile、/etc/profile.d/、
@@ -386,7 +386,7 @@ upsert_npmrc_kv() {
 }
 
 # ------------------------------------------------------------------------------
-# 3. 安装极致精简的基础 APT 包（绝不安装 maven / nodejs / npm / python3-venv）
+# 3. 安装极致精简的基础 APT 包（绝不安装 maven / nodejs / npm）
 # ------------------------------------------------------------------------------
 install_base_apt_packages() {
   if ! command -v apt-get >/dev/null 2>&1; then
@@ -396,28 +396,41 @@ install_base_apt_packages() {
 
   local required_pkgs=(
     curl
+    wget
     ca-certificates
+    gnupg
     git
     unzip
     zip
+    bzip2
     xz-utils
+    zstd
     python3
+    python3-venv
+    python3-yaml
     ripgrep
     fd-find
     jq
+    libxml2-utils
+    gettext
+    gawk
+    bsdextrautils
     file
     less
     lsof
     patch
     tree
     netcat-openbsd
+    bind9-dnsutils
     sqlite3
     rsync
     tmux
+    strace
     gcc
     libc6-dev
     zlib1g-dev
     make
+    pkg-config
   )
   if [[ "$INSTALL_ZSH" -eq 1 ]]; then
     required_pkgs+=(
@@ -1545,6 +1558,7 @@ main() {
     command -v quarkus      >/dev/null 2>&1 && echo "  - Quarkus CLI : $(cd /tmp && quarkus --version 2>&1 | head -n 1 || true) (Linux JVM)"
     command -v node         >/dev/null 2>&1 && echo "  - Node.js     : $(node -v)"
     command -v pnpm         >/dev/null 2>&1 && echo "  - pnpm        : $(pnpm --version) (store: $(pnpm store path 2>/dev/null || echo 'configured'))"
+    command -v python3      >/dev/null 2>&1 && echo "  - Python      : $(python3 --version 2>&1 | head -n 1 || true)"
     command -v uv           >/dev/null 2>&1 && echo "  - uv          : $(uv --version) (cache: $(uv cache dir 2>/dev/null || echo 'configured'))"
     command -v git          >/dev/null 2>&1 && echo "  - Git         : $(git --version) ($(git config user.name 2>/dev/null || echo '?') <$(git config user.email 2>/dev/null || echo '?')>)"
     if [[ ${#ACTIVE_MAC_LINKS[@]} -gt 0 ]]; then

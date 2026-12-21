@@ -49,10 +49,10 @@ exec zsh
 
 ### 2. Linux 原生精简运行时
 
-- **Java**：Linux 独立 **SDKMAN** 管理 **Oracle GraalVM 25**（默认自带 `gcc`、`libc6-dev`、`zlib1g-dev`、`make`，开箱支持 `native-image` 与 Quarkus native 编译）。全局 `/usr/local/bin/{java,javac,jar,jshell,native-image}` 指向 `~/.sdkman/candidates/java/current`，执行 `sdk default java <ver>` 后 AI Agent 与非交互 Shell 同步生效。
+- **Java**：Linux 独立 **SDKMAN** 管理 **Oracle GraalVM 25**（默认自带 `gcc`、`libc6-dev`、`zlib1g-dev`、`make`、`pkg-config`，开箱支持 `native-image` 与 Quarkus native 编译）。全局 `/usr/local/bin/{java,javac,jar,jshell,native-image}` 指向 `~/.sdkman/candidates/java/current`，执行 `sdk default java <ver>` 后 AI Agent 与非交互 Shell 同步生效。
 - **Node / pnpm**：独立单文件版 `pnpm`（**精确对齐宿主机版本**，先装成功再清理旧版）+ `pnpm env use --global lts` 管理官方精简 Node.js（零 Debian `npm` 依赖膨胀）。
-- **Python**：轻量 `python3` + 独立单文件版 `uv` / `uvx`。
-- **AI Agent 常用 CLI**：`rg` (`ripgrep`)、`fd` (`fd-find`)、`jq`、`file`、`less`、`lsof`、`patch`、`tree`、`nc`、`sqlite3`、`rsync`、`tmux`。
+- **Python**：轻量 `python3`（含 `python3-venv` 与 `python3-yaml`）+ 独立单文件版 `uv` / `uvx`（临时需要其他第三方校验模块时可直接 `uv run --no-project --with <pkg>` 复用宿主机缓存）。
+- **AI Agent 与常用开发 CLI**：`rg` (`ripgrep`)、`fd` (`fd-find`)、`jq`、`xmllint` (`libxml2-utils`)、`msgfmt` / `envsubst` (`gettext`)、`gawk`、`column` / `hexdump` (`bsdextrautils`)、`wget`、`gnupg`、`bzip2`、`zstd`、`dig` (`bind9-dnsutils`)、`strace`、`file`、`less`、`lsof`、`patch`、`tree`、`nc`、`sqlite3`、`rsync`、`tmux`。
 - **交互式 Shell**：默认通过系统官方源安装并自动切换为轻量 `zsh` + `zsh-autosuggestions` + `zsh-syntax-highlighting`（含历史持久化、补全、常用键位修复与缺失 `terminfo` 时自动回退 `xterm-256color`，无需 Oh My Zsh，启动约 ~20 ms）；同时保留 `~/.bashrc` 与 `/etc/profile.d`，对 AI Agent 与非交互脚本零影响，且支持 `--no-zsh` 跳过。
 
 ---
