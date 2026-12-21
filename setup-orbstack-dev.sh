@@ -15,7 +15,8 @@ set -euo pipefail
 #      - Git 配置与鉴权：保留 Linux 原生 git，[include] 继承宿主机 .gitconfig，
 #        HTTPS 自动复用宿主机 gh Keychain，SSH 自动复用 OrbStack SSH Agent 转发
 #      - Antigravity 全局定制：软链共享宿主机非空 ~/.gemini/{AGENTS,GEMINI}.md，
-#        并通过原生 ~/.gemini/config/{rules,skills}.json 引用宿主机对应目录（宿主机为单一事实源）
+#        通过原生 ~/.gemini/config/{rules,skills}.json 引用宿主机对应目录（宿主机为单一事实源），
+#        并在 VM 本地写入隔离的 ~/.gemini/config/rules/orbstack-dev-env.md（always_on，不污染宿主机）
 #   2. 极致精简 Linux 原生核心运行时（告别 APT 依赖膨胀）：
 #      - Java：Linux 独立 SDKMAN 管理 Oracle GraalVM 25（默认含 gcc/make/zlib1g-dev，开箱支持 native-image，随时 sdk 切换多版本）
 #      - Node/pnpm：独立单文件版 pnpm（精确对齐宿主机版本）+ `pnpm env` 管理官方精简 Node.js（零 Debian npm 垃圾包）
@@ -55,10 +56,12 @@ SDKMAN_DIR_PATH="${HOME}/.sdkman"
 JDK_CURRENT_LINK="${SDKMAN_DIR_PATH}/candidates/java/current"
 PNPM_HOME_DIR="${HOME}/.local/share/pnpm"
 PROFILE_D_FILE="/etc/profile.d/orbstack-dev-env.sh"
+ANTIGRAVITY_VM_RULE_FILE="${HOME}/.gemini/config/rules/orbstack-dev-env.md"
 
 BLOCK_START="# >>> orbstack-dev-env >>>"
 BLOCK_END="# <<< orbstack-dev-env <<<"
 WRAPPER_MARK="# managed-by: orbstack-dev-env"
+MD_MANAGED_MARK="<!-- managed-by: orbstack-dev-env -->"
 ACTIVE_MAC_LINKS=()
 
 usage() {
@@ -1237,37 +1240,120 @@ upsert_antigravity_manifest_json() {
   ok "已配置 Antigravity ${label}: ${manifest_json} -> ${target_dir}"
 }
 
+find_antigravity_symlink_ancestor() {
+  local rules_dir check_dir
+  rules_dir="$(dirname "$ANTIGRAVITY_VM_RULE_FILE")"
+  for check_dir in "${HOME}/.gemini" "${HOME}/.gemini/config" "$rules_dir"; do
+    if [[ -L "$check_dir" ]]; then
+      printf '%s\n' "$check_dir"
+      return 0
+    fi
+  done
+  return 1
+}
+
+is_managed_antigravity_vm_rule() {
+  local rule_path="$ANTIGRAVITY_VM_RULE_FILE"
+  if find_antigravity_symlink_ancestor >/dev/null 2>&1; then
+    return 1
+  fi
+  [[ ! -L "$rule_path" && -f "$rule_path" ]] && grep -qF "$MD_MANAGED_MARK" "$rule_path" 2>/dev/null
+}
+
+install_antigravity_vm_rule() {
+  local rule_path="$ANTIGRAVITY_VM_RULE_FILE"
+  local rules_dir symlink_ancestor
+  rules_dir="$(dirname "$rule_path")"
+
+  # 防御软链穿透：若用户手动将 ~/.gemini 或其子目录软链到了宿主机，绝不向其中写入 VM 专属规则
+  symlink_ancestor="$(find_antigravity_symlink_ancestor || true)"
+  if [[ -n "$symlink_ancestor" ]]; then
+    warn "跳过写入 Antigravity VM 专属规则：${symlink_ancestor} 当前为软链（$(readlink "$symlink_ancestor")），避免误写入外部目录"
+    return 0
+  fi
+
+  if [[ -L "$rule_path" || ( -e "$rule_path" && ! -f "$rule_path" ) ]]; then
+    warn "跳过 ${rule_path}（已存在非本脚本管理的软链或非常规文件）"
+    return 0
+  elif [[ -e "$rule_path" ]] && ! grep -qF "$MD_MANAGED_MARK" "$rule_path" 2>/dev/null; then
+    warn "跳过 ${rule_path}（已存在非本脚本管理的规则文件）"
+    return 0
+  fi
+
+  local rule_body rule_content
+  rule_body=$(cat <<'EOF'
+---
+trigger: always_on
+description: "OrbStack Linux VM shared-host boundaries and mac-link pitfalls"
+---
+
+# OrbStack Linux VM 边界约束
+
+当前运行于 **OrbStack Linux 虚拟机**（macOS 宿主机挂载于 `/Users` 与 `/mnt/mac`）：
+
+- **宿主机共享目录**：`/Users` 与 `/mnt/mac` 为 macOS 宿主机实时共享挂载（修改直接作用于宿主机）；在其中操作含原生二进制的依赖（如 `.venv`、`node_modules`）时注意避免与 macOS 环境互踩，需隔离 Linux Python 虚拟环境时优先设置 `UV_PROJECT_ENVIRONMENT=.venv-linux`。
+- **宿主机 `mac link` 边界**：`/opt/orbstack-guest/data/bin/cmdlinks` 下通过 `mac link` 链接的命令实际在 macOS 宿主机执行——**无法访问 Linux `/tmp`（tmpfs）及 `/proc`、`/dev/fd`、`/etc`**（临时文件改走 stdin 或 `/home`）；Linux 环境变量默认不透传（需 `ORBENV=VAR1:VAR2`）；**勿执行全局 `mac link` / `mac unlink`**（影响全部 VM）；Docker 引擎由宿主机 OrbStack 提供，VM 内无本地 `dockerd`。
+EOF
+)
+  rule_content="${rule_body}"$'\n\n'"${MD_MANAGED_MARK}"
+
+  if [[ -f "$rule_path" ]] && printf '%s\n' "$rule_content" | cmp -s - "$rule_path"; then
+    ok "Antigravity VM 专属规则已是最新（无需修改）: ${rule_path}"
+    return 0
+  fi
+
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    printf '\033[1;36m[DRY ]\033[0m 写入 Antigravity VM 专属规则: %s\n' "$rule_path"
+    return 0
+  fi
+
+  mkdir -p "$rules_dir"
+  local tmp_file
+  tmp_file="$(mktemp "${rules_dir}/.$(basename "$rule_path").XXXXXX")"
+  if ! { printf '%s\n' "$rule_content" > "$tmp_file" && chmod 644 "$tmp_file" && mv -f "$tmp_file" "$rule_path"; }; then
+    rm -f "$tmp_file"
+    err "更新 Antigravity VM 专属规则失败: ${rule_path}"
+    return 1
+  fi
+  ok "已更新 Antigravity VM 专属规则: ${rule_path}"
+}
+
 setup_antigravity_config() {
   local mac_home="$1"
   local mac_gemini_dir="${mac_home}/.gemini"
 
-  if [[ ! -d "$mac_gemini_dir" ]]; then
+  if [[ ! -d "$mac_gemini_dir" && ! -d "${HOME}/.gemini" && ! -x "${HOME}/.local/bin/agy" ]] && ! command -v agy >/dev/null 2>&1; then
     return 0
   fi
 
-  # 9.1 全局单文件规则：仅软链宿主机实际存在的非空 AGENTS.md / GEMINI.md（忽略 0 字节占位文件）
-  local rule_file
-  for rule_file in AGENTS.md GEMINI.md; do
-    if [[ -f "${mac_gemini_dir}/${rule_file}" && -s "${mac_gemini_dir}/${rule_file}" ]]; then
-      safe_symlink "${mac_gemini_dir}/${rule_file}" "${HOME}/.gemini/${rule_file}" 0
-    fi
-  done
+  if [[ -d "$mac_gemini_dir" ]]; then
+    # 9.1 全局单文件规则：仅软链宿主机实际存在的非空 AGENTS.md / GEMINI.md（忽略 0 字节占位文件）
+    local rule_file
+    for rule_file in AGENTS.md GEMINI.md; do
+      if [[ -f "${mac_gemini_dir}/${rule_file}" && -s "${mac_gemini_dir}/${rule_file}" ]]; then
+        safe_symlink "${mac_gemini_dir}/${rule_file}" "${HOME}/.gemini/${rule_file}" 0
+      fi
+    done
 
-  # 9.2 全局模块化规则目录（按需：仅当宿主机存在 ~/.gemini/config/rules 时通过 rules.json 注册）
-  if [[ -d "${mac_gemini_dir}/config/rules" ]]; then
-    upsert_antigravity_manifest_json "${HOME}/.gemini/config/rules.json" "${mac_gemini_dir}/config/rules" "rules.json"
+    # 9.2 全局模块化规则目录（按需：仅当宿主机存在 ~/.gemini/config/rules 时通过 rules.json 注册）
+    if [[ -d "${mac_gemini_dir}/config/rules" ]]; then
+      upsert_antigravity_manifest_json "${HOME}/.gemini/config/rules.json" "${mac_gemini_dir}/config/rules" "rules.json"
+    fi
+
+    # 9.3 全局 Skills 目录：通过原生 ~/.gemini/config/skills.json 引用宿主机目录（不软链目录）
+    if [[ -d "${mac_gemini_dir}/config" ]]; then
+      local mac_skills_dir="${mac_gemini_dir}/config/skills"
+      if [[ ! -d "$mac_skills_dir" ]]; then
+        run_cmd mkdir -p "$mac_skills_dir" 2>/dev/null || true
+      fi
+      if [[ -d "$mac_skills_dir" || "$DRY_RUN" -eq 1 ]]; then
+        upsert_antigravity_manifest_json "${HOME}/.gemini/config/skills.json" "$mac_skills_dir" "skills.json"
+      fi
+    fi
   fi
 
-  # 9.3 全局 Skills 目录：通过原生 ~/.gemini/config/skills.json 引用宿主机目录（不软链目录）
-  if [[ -d "${mac_gemini_dir}/config" ]]; then
-    local mac_skills_dir="${mac_gemini_dir}/config/skills"
-    if [[ ! -d "$mac_skills_dir" ]]; then
-      run_cmd mkdir -p "$mac_skills_dir" 2>/dev/null || true
-    fi
-    if [[ -d "$mac_skills_dir" || "$DRY_RUN" -eq 1 ]]; then
-      upsert_antigravity_manifest_json "${HOME}/.gemini/config/skills.json" "$mac_skills_dir" "skills.json"
-    fi
-  fi
+  # 9.4 VM 专属环境约束规则：写入原生 ~/.gemini/config/rules/orbstack-dev-env.md（与宿主机彻底隔离）
+  install_antigravity_vm_rule
 }
 
 # ------------------------------------------------------------------------------
@@ -1576,6 +1662,9 @@ main() {
     fi
     if antigravity_manifest_has_path "${HOME}/.gemini/config/skills.json" "${mac_home}/.gemini/config/skills"; then
       echo "  - Agy skills  : ~/.gemini/config/skills.json -> ${mac_home}/.gemini/config/skills"
+    fi
+    if is_managed_antigravity_vm_rule; then
+      echo "  - Agy VM rule : ~/.gemini/config/rules/orbstack-dev-env.md (always_on, VM-only)"
     fi
     echo
     echo "提示：代码库位于宿主机 /Users/... 时，如在同一项目交替在 macOS 与 Linux 运行 Python/Node，"
